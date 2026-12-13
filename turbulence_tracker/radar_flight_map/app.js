@@ -40,11 +40,16 @@ const startOpacity = nws.opacity?.national ?? 0.6;
 
 const map = L.map("map", { worldCopyJump: true, zoomSnap: 0.25 }).setView([startLat, startLon], startZoom);
 
-L.tileLayer("https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png", {
-  attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/">CARTO</a>',
-  subdomains: "abcd",
-  maxZoom: 18,
+const ESRI = "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas";
+L.tileLayer(`${ESRI}/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}`, {
+  attribution: "Basemap &copy; Esri, HERE, Garmin, &copy; OpenStreetMap contributors",
+  maxZoom: 16,
 }).addTo(map);
+// Labels and state lines go above the radar so they stay readable.
+map.createPane("labels");
+map.getPane("labels").style.zIndex = 450;
+map.getPane("labels").style.pointerEvents = "none";
+L.tileLayer(`${ESRI}/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}`, { pane: "labels", maxZoom: 16 }).addTo(map);
 
 // ---------- radar (static latest frame, or an animated loop like radar.weather.gov) ----------
 
@@ -307,8 +312,12 @@ function parseQuery(raw) {
 
 async function poll() {
   if (!query) return;
-  const { flight, errors } = await findFlight(query);
+  const { flight, errors, proxied } = await findFlight(query);
   if (!flight) {
+    if (errors.length && !proxied) {
+      setStatus("The flight feeds block direct browser requests. Start the page with `python serve.py` and open http://localhost:8000 instead.", true);
+      return;
+    }
     const why = errors.length ? ` Errors: ${errors.join("; ")}` : "";
     setStatus(`${query} isn't visible on any ADS-B feed right now (not airborne, or out of receiver range).${why}`, errors.length > 0);
     return;

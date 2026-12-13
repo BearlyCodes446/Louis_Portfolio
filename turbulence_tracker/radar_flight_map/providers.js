@@ -27,7 +27,7 @@ async function getJson(url, timeoutMs = 10000) {
   }
 }
 
-// adsb.lol and airplanes.live both serve the readsb "v2" API format.
+// adsb.lol serves the readsb "v2" API format.
 function fromReadsb(ac, nowMs, source) {
   if (ac == null || ac.lat == null || ac.lon == null) return null;
   const onGround = ac.alt_baro === "ground";
@@ -48,12 +48,29 @@ function fromReadsb(ac, nowMs, source) {
   };
 }
 
-function readsbProvider(name, base) {
+// The feeds don't send CORS headers, so the browser can only reach them
+// through serve.py's /proxy. Detected once; without it, calls go direct
+// (works only from a page/extension context that ignores CORS).
+let proxyCheck = null;
+function hasProxy() {
+  if (!proxyCheck) {
+    proxyCheck = location.protocol.startsWith("http")
+      ? fetch("/proxy/health", { cache: "no-store" }).then((r) => r.ok).catch(() => false)
+      : Promise.resolve(false);
+  }
+  return proxyCheck;
+}
+
+async function feedUrl(feed, directBase, path) {
+  return (await hasProxy()) ? `/proxy/${feed}/${path}` : `${directBase}/${path}`;
+}
+
+function readsbProvider(name, feed, directBase) {
   return {
     name,
     async lookup(q) {
-      const path = isHex(q) ? `hex/${q.toLowerCase()}` : `callsign/${q.toUpperCase()}`;
-      const data = await getJson(`${base}/${path}`);
+      const path = isHex(q) ? `v2/hex/${q.toLowerCase()}` : `v2/callsign/${q.toUpperCase()}`;
+      const data = await getJson(await feedUrl(feed, directBase, path));
       const list = data.ac || [];
       if (!list.length) return null;
       // Prefer the freshest position if several transponders match.
@@ -68,10 +85,8 @@ function readsbProvider(name, base) {
 const openSkyProvider = {
   name: "OpenSky",
   async lookup(q) {
-    const url = isHex(q)
-      ? `https://opensky-network.org/api/states/all?icao24=${q.toLowerCase()}`
-      : "https://opensky-network.org/api/states/all";
-    const data = await getJson(url, 20000);
+    const path = isHex(q) ? `api/states/all?icao24=${q.toLowerCase()}` : "api/states/all";
+    const data = await getJson(await feedUrl("opensky", "https://opensky-network.org", path), 20000);
     const want = q.toUpperCase();
     const s = (data.states || []).find((st) =>
       isHex(q) ? st[0] === q.toLowerCase() : (st[1] || "").trim().toUpperCase() === want
@@ -97,8 +112,7 @@ const openSkyProvider = {
 };
 
 const FLIGHT_PROVIDERS = [
-  readsbProvider("adsb.lol", "https://api.adsb.lol/v2"),
-  readsbProvider("airplanes.live", "https://api.airplanes.live/v2"),
+  readsbProvider("adsb.lol", "adsb.lol", "https://api.adsb.lol"),
   openSkyProvider,
 ];
 
@@ -113,9 +127,9 @@ async function findFlight(query, providers = FLIGHT_PROVIDERS) {
       errors.push(`${p.name}: ${e.message || e}`);
     }
   }
-  return { flight: null, errors };
+  return { flight: null, errors, proxied: await hasProxy() };
 }
 
 if (typeof module !== "undefined") {
-  module.exports = { findFlight, fromReadsb, isHex, FLIGHT_PROVIDERS };
+  module.exports = { findFlight, fromReadsb, isHex, hasProxy, FLIGHT_PROVIDERS };
 }
