@@ -62,6 +62,11 @@ function drawPrediction(data, refLon) {
   predictLayer.clearLayers();
   if (!$showPredict.checked) return;
 
+  if (data.flown?.length > 1) {
+    L.polyline(unwrap(data.flown, refLon), { color: "#ffffff", weight: 1.5, opacity: 0.5 })
+      .bindTooltip("Flown so far today", { sticky: true }).addTo(predictLayer);
+  }
+
   for (const h of data.history || []) {
     L.polyline(unwrap(h.path, refLon), {
       color: "#9aa5b5", weight: 1.5, opacity: 0.45, dashArray: "2 6", interactive: true,
@@ -106,7 +111,9 @@ function renderOutlook(data) {
     ? `${data.route.origin.iata || data.route.origin.icao} → ${data.route.destination.iata || data.route.destination.icao}. ` : "";
   setP("method", m.kind === "history"
     ? `${route}Follows this flight's ${m.date} track (${m.icao24.toUpperCase()}), which passed ${m.miss_nm} nm from here. ${m.flights_found} past flights found.`
-    : `${route}No usable past track, so this is the great circle to the destination.`);
+    : `${route}No usable past track, so this is the great circle to the destination.`
+      + (data.notes?.find((n) => n.includes("OPENSKY_CLIENT_ID"))
+        ? " Past-flight history needs a free OpenSky API client (see README)." : ""));
 
   const n = data.summary.next, r = data.summary.rest;
   setBadge("next-level", n.level);
@@ -153,22 +160,25 @@ async function onFlightUpdate(flight, pos) {
   try {
     const params = new URLSearchParams({
       callsign: (flight.callsign || query).trim(), lat: flight.lat.toFixed(4), lon: flight.lon.toFixed(4),
-      alt: Math.round(flight.altFt ?? 35000), gs: Math.round(flight.gsKt ?? 0),
+      alt: Math.round(flight.altFt ?? 35000), gs: Math.round(flight.gsKt ?? 0), hex: flight.hex,
     });
     for (const k of ["origin", "dest"]) {
       const v = pageParams.get(k);
       if (v) params.set(k, v);
     }
     const res = await fetch(`/api/predict?${params}`, { cache: "no-store" });
-    const data = await res.json().catch(() => ({ ok: false, error: `${res.status}` }));
-    if (!data.ok) throw new Error(data.error || res.status);
+    const data = await res.json().catch(() => ({ ok: false, error: `server answered ${res.status}` }));
+    if (!data.ok) {
+      const why = [data.error, ...(data.notes || [])].filter(Boolean).join("; ");
+      throw new Error(why || `server answered ${res.status}`);
+    }
     prediction = { at: Date.now(), callsign: query, data, refLon: pos[1] };
     drawPrediction(data, pos[1]);
     renderOutlook(data);
     radarAhead(data);
   } catch (e) {
     $predict.hidden = false;
-    setP("method", `Predicted path unavailable: ${e.message || e}. It needs serve.py with numpy/pandas/requests installed.`);
+    setP("method", `Predicted path unavailable: ${e.message || e}`);
     prediction = { at: Date.now() - PREDICT_REFRESH_MS + 60000, callsign: query, data: null }; // retry in 1 min
   } finally {
     predicting = false;
