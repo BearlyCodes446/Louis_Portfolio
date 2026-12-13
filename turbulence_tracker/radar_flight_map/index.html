@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Live flight over NWS radar</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div id="map"></div>
+
+  <aside id="panel">
+    <form id="search">
+      <input id="callsign" name="callsign" placeholder="Callsign or ICAO hex (e.g. KAL036)" autocomplete="off" spellcheck="false" />
+      <button type="submit">Track</button>
+    </form>
+
+    <div id="status" class="muted">Enter a callsign to start.</div>
+
+    <dl id="flight" hidden>
+      <dt>Callsign</dt><dd data-f="callsign">-</dd>
+      <dt>Aircraft</dt><dd data-f="aircraft">-</dd>
+      <dt>Position</dt><dd data-f="position">-</dd>
+      <dt>Altitude</dt><dd data-f="altitude">-</dd>
+      <dt>Ground speed</dt><dd data-f="speed">-</dd>
+      <dt>Vertical rate</dt><dd data-f="vrate">-</dd>
+      <dt>Heading</dt><dd data-f="track">-</dd>
+      <dt>Radar under aircraft</dt><dd data-f="dbz">-</dd>
+      <dt>Data source</dt><dd data-f="source">-</dd>
+      <dt>Last update</dt><dd data-f="updated">-</dd>
+    </dl>
+
+    <label class="toggle"><input type="checkbox" id="follow" checked /> Keep aircraft centred</label>
+    <label class="toggle"><input type="checkbox" id="animate" /> Animate radar loop <span id="frame-time" class="muted">latest</span></label>
+    <label class="toggle">Radar opacity <input type="range" id="opacity" min="0" max="1" step="0.05" value="0.6" /></label>
+
+    <div id="legend">
+      <div class="muted">Base reflectivity (dBZ)</div>
+      <div class="bar"></div>
+      <div class="ticks"><span>-25</span><span>0</span><span>25</span><span>50</span><span>75</span></div>
+    </div>
+
+    <p class="muted small">
+      Radar: NWS/NCEP MRMS base reflectivity (CONUS only).
+      Flights: community ADS-B feeds (adsb.lol, OpenSky), via serve.py.
+      Not for navigation.
+    </p>
+  </aside>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <script src="providers.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

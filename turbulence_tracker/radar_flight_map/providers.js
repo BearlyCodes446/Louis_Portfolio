@@ -1,0 +1,135 @@
+// Flight data providers. Each one takes a query (callsign or ICAO 24-bit hex)
+// and resolves to a normalised position object, or null when the aircraft
+// isn't visible to that network. Providers are tried in order.
+//
+// Normalised shape:
+//   { hex, callsign, lat, lon, altFt, gsKt, trackDeg, vrateFpm,
+//     type, reg, onGround, seenAt (ms epoch), source }
+
+const FT_PER_M = 3.28084;
+const KT_PER_MS = 1.94384;
+
+const HEX_RE = /^[0-9a-f]{6}$/i;
+
+function isHex(q) {
+  return HEX_RE.test(q);
+}
+
+async function getJson(url, timeoutMs = 10000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { signal: ctrl.signal, cache: "no-store" });
+    if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// adsb.lol serves the readsb "v2" API format.
+function fromReadsb(ac, nowMs, source) {
+  if (ac == null || ac.lat == null || ac.lon == null) return null;
+  const onGround = ac.alt_baro === "ground";
+  return {
+    hex: (ac.hex || "").toLowerCase(),
+    callsign: (ac.flight || "").trim(),
+    lat: ac.lat,
+    lon: ac.lon,
+    altFt: onGround ? 0 : (typeof ac.alt_baro === "number" ? ac.alt_baro : ac.alt_geom ?? null),
+    gsKt: ac.gs ?? null,
+    trackDeg: ac.track ?? ac.true_heading ?? null,
+    vrateFpm: ac.baro_rate ?? ac.geom_rate ?? null,
+    type: ac.t || null,
+    reg: ac.r || null,
+    onGround,
+    seenAt: nowMs - (ac.seen_pos ?? ac.seen ?? 0) * 1000,
+    source,
+  };
+}
+
+// The feeds don't send CORS headers, so the browser can only reach them
+// through serve.py's /proxy. Detected once; without it, calls go direct
+// (works only from a page/extension context that ignores CORS).
+let proxyCheck = null;
+function hasProxy() {
+  if (!proxyCheck) {
+    proxyCheck = location.protocol.startsWith("http")
+      ? fetch("/proxy/health", { cache: "no-store" }).then((r) => r.ok).catch(() => false)
+      : Promise.resolve(false);
+  }
+  return proxyCheck;
+}
+
+async function feedUrl(feed, directBase, path) {
+  return (await hasProxy()) ? `/proxy/${feed}/${path}` : `${directBase}/${path}`;
+}
+
+function readsbProvider(name, feed, directBase) {
+  return {
+    name,
+    async lookup(q) {
+      const path = isHex(q) ? `v2/hex/${q.toLowerCase()}` : `v2/callsign/${q.toUpperCase()}`;
+      const data = await getJson(await feedUrl(feed, directBase, path));
+      const list = data.ac || [];
+      if (!list.length) return null;
+      // Prefer the freshest position if several transponders match.
+      list.sort((a, b) => (a.seen_pos ?? 99) - (b.seen_pos ?? 99));
+      return fromReadsb(list[0], data.now ?? Date.now(), name);
+    },
+  };
+}
+
+// OpenSky anonymous REST API. Callsign search has no server-side filter, so
+// we pull all states and filter here; it's heavy, so it runs last.
+const openSkyProvider = {
+  name: "OpenSky",
+  async lookup(q) {
+    const path = isHex(q) ? `api/states/all?icao24=${q.toLowerCase()}` : "api/states/all";
+    const data = await getJson(await feedUrl("opensky", "https://opensky-network.org", path), 20000);
+    const want = q.toUpperCase();
+    const s = (data.states || []).find((st) =>
+      isHex(q) ? st[0] === q.toLowerCase() : (st[1] || "").trim().toUpperCase() === want
+    );
+    if (!s || s[5] == null || s[6] == null) return null;
+    const altM = s[7] ?? s[13];
+    return {
+      hex: s[0],
+      callsign: (s[1] || "").trim(),
+      lat: s[6],
+      lon: s[5],
+      altFt: s[8] ? 0 : altM != null ? altM * FT_PER_M : null,
+      gsKt: s[9] != null ? s[9] * KT_PER_MS : null,
+      trackDeg: s[10],
+      vrateFpm: s[11] != null ? s[11] * FT_PER_M * 60 : null,
+      type: null,
+      reg: null,
+      onGround: !!s[8],
+      seenAt: (s[3] ?? data.time) * 1000,
+      source: "OpenSky",
+    };
+  },
+};
+
+const FLIGHT_PROVIDERS = [
+  readsbProvider("adsb.lol", "adsb.lol", "https://api.adsb.lol"),
+  openSkyProvider,
+];
+
+// Try each provider in turn; return the first hit plus any errors seen.
+async function findFlight(query, providers = FLIGHT_PROVIDERS) {
+  const errors = [];
+  for (const p of providers) {
+    try {
+      const hit = await p.lookup(query);
+      if (hit) return { flight: hit, errors };
+    } catch (e) {
+      errors.push(`${p.name}: ${e.message || e}`);
+    }
+  }
+  return { flight: null, errors, proxied: await hasProxy() };
+}
+
+if (typeof module !== "undefined") {
+  module.exports = { findFlight, fromReadsb, isHex, hasProxy, FLIGHT_PROVIDERS };
+}

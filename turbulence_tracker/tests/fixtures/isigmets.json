@@ -1,0 +1,11 @@
+[
+  {
+    "isigmetId": 5544, "icaoId": "RJTD", "firId": "RJJJ", "firName": "FUKUOKA",
+    "receiptTime": "2024-01-04 02:10:00.000Z",
+    "validTimeFrom": 1704334200, "validTimeTo": 1704348600,
+    "seriesId": "N03", "hazard": "TURB", "qualifier": "SEV",
+    "geom": "AREA", "base": 30000, "top": 40000, "dir": "W", "spd": 40,
+    "rawSigmet": "WSJP31 RJTD 040210 RJJJ SIGMET N03 VALID 040210/040610 RJTD- FUKUOKA FIR SEV TURB FCST ... FL300/400 MOV W 40KT NC=",
+    "coords": [{"lat": 34.0, "lon": 140.0}, {"lat": 36.0, "lon": 145.0}, {"lat": 33.0, "lon": 146.0}]
+  }
+]

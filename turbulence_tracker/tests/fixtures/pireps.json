@@ -1,0 +1,44 @@
+[
+  {
+    "receiptTime": "2024-01-04 00:13:00", "obsTime": 1704327120,
+    "icaoId": "KCOU", "acType": "E170", "lat": 38.65, "lon": -92.65,
+    "fltLvl": 140, "fltLvlType": "OTHER",
+    "tbInt1": "LGT-MOD", "tbType1": "CHOP", "tbFreq1": null,
+    "tbBas1": 140, "tbTop1": 170,
+    "pirepType": "PIREP",
+    "rawOb": "COU UA /OV COU270040/TM 0012/FL140/TP E170/TB LGT-MOD CHOP 140-170/RM DURC"
+  },
+  {
+    "receiptTime": "2024-01-04 00:41:00", "obsTime": 1704328800,
+    "icaoId": "KDEN", "acType": "B738", "lat": 39.86, "lon": -104.67,
+    "fltLvl": 350, "fltLvlType": "OTHER",
+    "tbInt1": "MOD", "tbType1": "CAT", "tbFreq1": "OCNL", "tbBas1": 330, "tbTop1": 370,
+    "tbInt2": "SEV", "tbType2": "CAT", "tbFreq2": null, "tbBas2": null, "tbTop2": null,
+    "pirepType": "Urgent PIREP",
+    "rawOb": "DEN UUA /OV DEN/TM 0040/FL350/TP B738/TB OCNL MOD CAT 330-370 SEV CAT"
+  },
+  {
+    "receiptTime": "2024-01-04 00:30:00", "obsTime": 1704327900,
+    "icaoId": "KORD", "acType": "CRJ9", "lat": 41.98, "lon": -87.9,
+    "fltLvl": 90, "fltLvlType": "OTHER",
+    "icgInt1": "LGT", "icgType1": "RIME",
+    "pirepType": "PIREP",
+    "rawOb": "ORD UA /OV ORD/TM 0025/FL090/TP CRJ9/IC LGT RIME"
+  },
+  {
+    "receiptTime": "2024-01-04 00:20:00", "obsTime": 1704327600,
+    "icaoId": null, "acType": "A332", "lat": 52.5, "lon": -40.0,
+    "fltLvl": 380, "fltLvlType": "OTHER",
+    "tbInt1": "MOD/SEV", "tbType1": null, "tbBas1": null, "tbTop1": null,
+    "pirepType": "AIREP",
+    "rawOb": "ARP UAL919 5230N 04000W 0020 F380 TURB MOD/SEV"
+  },
+  {
+    "receiptTime": "2024-01-04 00:35:00", "obsTime": 1704328500,
+    "icaoId": "KSLC", "acType": "A320", "lat": 40.79, "lon": -111.98,
+    "fltLvl": 240, "fltLvlType": "OTHER",
+    "tbInt1": "NEG", "tbBas1": 240, "tbTop1": 240,
+    "pirepType": "PIREP",
+    "rawOb": "SLC UA /OV SLC/TM 0035/FL240/TP A320/TB NEG"
+  }
+]
