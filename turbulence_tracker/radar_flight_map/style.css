@@ -41,3 +41,12 @@ dd { margin: 0; font-variant-numeric: tabular-nums; text-align: right; }
 @media (max-width: 600px) {
   #panel { top: auto; bottom: 0; right: 0; left: 0; width: auto; max-height: 45%; border-radius: 10px 10px 0 0; }
 }
+
+#predict { border-top: 1px solid #2c3441; padding-top: 8px; margin: 8px 0; }
+#predict h3 { font-size: 13px; margin: 0 0 4px; font-weight: 600; }
+#predict dd.small { color: #c9d1dc; }
+.badge { display: inline-block; padding: 1px 8px; border-radius: 10px; font-weight: 600; color: #111; background: #9aa5b5; }
+.pathkey { display: flex; flex-wrap: wrap; gap: 4px 10px; color: #9aa5b5; margin-top: 6px; }
+.pathkey .dash { display: inline-block; width: 18px; border-top: 3px dashed; margin-right: 4px; vertical-align: middle; }
+.eta-label { background: rgba(18,22,30,.85); color: #e8ecf2; border: 0; font-size: 11px; padding: 1px 5px; border-radius: 4px; box-shadow: none; }
+.eta-label::before { display: none; }

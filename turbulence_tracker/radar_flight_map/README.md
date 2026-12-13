@@ -30,11 +30,44 @@ Flightradar24 itself has no free public API, so the page uses community ADS-B
 feeds that see the same transponder. A Flightradar24 or FlightAware URL is only
 used to read the callsign.
 
+## Predicted path and turbulence outlook
+
+Once the aircraft is found, the page asks `serve.py` for `/api/predict`, which
+runs `turbulence_tracker/predicted_path.py`:
+
+1. **Route.** It gets the origin and destination from adsb.lol's route database (KAL036: ATL → ICN).
+   You can override this with `&origin=KATL&dest=RKSI` in the page URL.
+2. **History.** It gets the last 6 days of OpenSky departures from the origin, keeps those
+   flying the same callsign (a different tail most days), and downloads each one's track.
+3. **Prediction.** The past track that passes closest to the aircraft's current position is the
+   reference, and the predicted path is that track from here onward. If no past track is
+   usable, the path is the great circle to the destination.
+4. **Turbulence.** `risk.score_path` splits the path into ~25 nm segments and gives each one
+   an ETA from the current ground speed. It scores each segment from live PIREPs (last 2 h)
+   and turbulence advisories (SIGMET, international SIGMET, AIRMET, G-AIRMET). An advisory
+   only counts if it's valid at the segment's ETA, so a G-AIRMET forecast snapshot for
+   +3 h affects the far end of the path, not the part just ahead.
+
+On the map, past flights are thin grey dashes. The predicted path is a thick dashed line,
+coloured by segment score: green smooth, yellow light, orange moderate, red
+moderate-severe, magenta severe. It's thicker for the next 60 minutes, with a
+`+60 min` marker. The panel shows the risk level for the next hour and for the
+rest of the route, using the same ES/VaR tail measure as `score_route`. It also
+shows the strongest radar echo on the next hour of path, sampled from the NWS layer.
+
+The prediction refreshes every 5 minutes. Past flights and tracks are cached in
+`turbulence_tracker/.cache/`, which keeps OpenSky usage low. Anonymous access
+gets 400 credits a day; a 2-day departures query costs 30. With
+`OPENSKY_CLIENT_ID` / `OPENSKY_CLIENT_SECRET` set, `serve.py` uses an OAuth
+token for a bigger allowance.
+
 ## Running it
 
-No build step and no dependencies beyond Python 3:
+No build step. The map and live position need only Python 3; the predicted
+path needs the package's requirements:
 
 ```bash
+pip install -r turbulence_tracker/requirements.txt
 cd turbulence_tracker/radar_flight_map
 python serve.py
 # open http://localhost:8000/?flight=KAL036
@@ -47,6 +80,12 @@ radar does allow browser requests, so the radar works on any static host (such
 as GitHub Pages), but the aircraft won't show there without the proxy.
 
 ## Limits
+
+- The predicted path is "where this flight went on a recent day", not the filed
+  flight plan. Over the Pacific, track systems and winds can move the route by
+  hundreds of miles from day to day.
+- No-advisory/no-PIREP means "nothing reported", not "smooth". Over oceans there
+  are few PIREPs and only international SIGMETs.
 
 - Radar coverage is the continental US. Over the Pacific or Asia the aircraft
   still shows, but there's no radar under it.

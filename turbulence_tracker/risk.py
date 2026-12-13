@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
-from .geo import haversine_nm, point_in_polygon, route_segments
+from .geo import haversine_nm, path_segments, point_in_polygon, route_segments
 
 # Ordinal intensity scale. Ranges like "LGT-MOD" sit halfway between.
 INTENSITY_SCALE = {
@@ -136,6 +136,10 @@ def advisory_segment_scores(seg, advisories, cruise_ft, when, params):
         return scores, labels
 
     buf = params.advisory_alt_buffer_ft
+    # `when` may be one time for the whole route or one per segment (ETA).
+    seg_times = None
+    if when is not None and not isinstance(when, pd.Timestamp) and np.ndim(when) == 1:
+        seg_times = pd.DatetimeIndex(when)
     for _, adv in advisories.iterrows():
         sev = intensity_to_score(adv.get("intensity"))
         if np.isnan(sev):
@@ -146,15 +150,18 @@ def advisory_segment_scores(seg, advisories, cruise_ft, when, params):
         top = np.inf if pd.isna(top) else float(top)
         if not (base - buf <= cruise_ft <= top + buf):
             continue
+        vf, vt = adv.get("valid_from"), adv.get("valid_to")
+        valid = np.ones(n_seg, dtype=bool)
         if when is not None:
-            t = pd.Timestamp(when)
-            vf, vt = adv.get("valid_from"), adv.get("valid_to")
-            if pd.notna(vf) and t < pd.Timestamp(vf):
-                continue
-            if pd.notna(vt) and t > pd.Timestamp(vt):
+            t = seg_times if seg_times is not None else pd.DatetimeIndex([pd.Timestamp(when)] * n_seg)
+            if pd.notna(vf):
+                valid &= np.asarray(t >= pd.Timestamp(vf))
+            if pd.notna(vt):
+                valid &= np.asarray(t <= pd.Timestamp(vt))
+            if not valid.any():
                 continue
         for i in range(n_seg):
-            if point_in_polygon(seg["mid_lat"][i], seg["mid_lon"][i],
+            if valid[i] and point_in_polygon(seg["mid_lat"][i], seg["mid_lon"][i],
                                 adv["lats"], adv["lons"]):
                 if sev > scores[i]:
                     scores[i] = sev
@@ -253,3 +260,72 @@ def score_route(origin, destination, cruise_ft, pireps=None, advisories=None,
         "level": risk_level(es),
     }
     return RouteRisk(o_code, d_code, cruise_ft, seg["total_nm"], df, summary)
+
+
+def _utc(t):
+    t = pd.Timestamp(t)
+    return t.tz_localize("UTC") if t.tzinfo is None else t.tz_convert("UTC")
+
+
+def score_path(lats, lons, cruise_ft, pireps=None, advisories=None, now=None,
+               speed_kt=None, horizon_min=60.0, params=None):
+    """Score turbulence risk along an arbitrary path, e.g. a predicted track.
+
+    Unlike score_route, each segment gets its own ETA (now + distance / speed),
+    so an advisory only counts if it is valid when the aircraft gets there,
+    and the result is split into the next `horizon_min` minutes and the rest.
+    PIREPs are aged against `now`: they are observations, not forecasts.
+
+    Returns (segments DataFrame, {"next": summary, "rest": summary, "all": summary}).
+    """
+    params = params or ScoringParams()
+    now = _utc(now) if now is not None else pd.Timestamp.now(tz="UTC")
+    pireps, advisories = normalise_inputs(pireps, advisories)
+    seg = path_segments(lats, lons, params.segment_nm)
+
+    if speed_kt and speed_kt > 0:
+        eta_min = seg["along_track_nm"] / speed_kt * 60.0
+    else:
+        eta_min = np.full(len(seg["mid_lat"]), np.nan)
+    eta = pd.DatetimeIndex([now + pd.Timedelta(minutes=float(m)) if np.isfinite(m) else now
+                            for m in eta_min])
+
+    p_score, n_near = pirep_segment_scores(seg, pireps, cruise_ft, now, params)
+    a_score, a_label = advisory_segment_scores(seg, advisories, cruise_ft, eta, params)
+    score = np.maximum(p_score, a_score)
+
+    df = pd.DataFrame({
+        "along_track_nm": seg["along_track_nm"],
+        "start_lat": seg["start_lat"], "start_lon": seg["start_lon"],
+        "end_lat": seg["end_lat"], "end_lon": seg["end_lon"],
+        "mid_lat": seg["mid_lat"], "mid_lon": seg["mid_lon"],
+        "length_nm": seg["length_nm"],
+        "eta_min": eta_min, "eta": eta,
+        "pirep_score": p_score, "pireps_nearby": n_near,
+        "advisory_score": a_score,
+        "advisories": [", ".join(sorted(set(x))) for x in a_label],
+        "score": score,
+    })
+    in_horizon = (df["eta_min"] <= horizon_min).to_numpy()
+    if not np.isfinite(eta_min).any():
+        in_horizon[:] = False
+
+    def summarise(mask):
+        s = score[mask]
+        if s.size == 0:
+            return {"segments": 0, "nm": 0.0, "mean": 0.0, "max": 0.0,
+                    "var": 0.0, "es": 0.0, "level": "smooth", "worst": None}
+        var, es = tail_risk(s, params.tail_alpha)
+        sub = df[mask]
+        w = sub.loc[sub["score"].idxmax()]
+        return {"segments": int(s.size), "nm": float(sub["length_nm"].sum()),
+                "mean": float(s.mean()), "max": float(s.max()), "var": var, "es": es,
+                "level": risk_level(es),
+                "share_moderate_plus": float((s >= MODERATE).mean()),
+                "worst": {"lat": float(w["mid_lat"]), "lon": float(w["mid_lon"]),
+                          "score": float(w["score"]), "eta_min": float(w["eta_min"]),
+                          "advisories": w["advisories"]}}
+
+    return df, {"next": summarise(in_horizon), "rest": summarise(~in_horizon),
+                "all": summarise(np.ones(len(df), dtype=bool)),
+                "horizon_min": horizon_min}

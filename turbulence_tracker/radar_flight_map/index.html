@@ -31,7 +31,29 @@
       <dt>Last update</dt><dd data-f="updated">-</dd>
     </dl>
 
+    <section id="predict" hidden>
+      <h3>Predicted path <span class="muted" data-p="age"></span></h3>
+      <div class="muted small" data-p="method">-</div>
+      <dl>
+        <dt>Next hour</dt><dd><span class="badge" data-p="next-level">-</span></dd>
+        <dt></dt><dd class="small" data-p="next-detail">-</dd>
+        <dt>Radar ahead</dt><dd class="small" data-p="radar-ahead">-</dd>
+        <dt>Rest of route</dt><dd><span class="badge" data-p="rest-level">-</span></dd>
+        <dt></dt><dd class="small" data-p="rest-detail">-</dd>
+      </dl>
+      <div class="small" data-p="advisories"></div>
+      <div class="pathkey small">
+        <span><i class="dash" style="border-color:#8bd17c"></i>smooth</span>
+        <span><i class="dash" style="border-color:#ffee58"></i>light</span>
+        <span><i class="dash" style="border-color:#ffa726"></i>moderate</span>
+        <span><i class="dash" style="border-color:#ef5350"></i>mod-sev</span>
+        <span><i class="dash" style="border-color:#e040fb"></i>severe</span>
+        <span><i class="dash" style="border-color:#9aa5b5;opacity:.6"></i>past flights</span>
+      </div>
+    </section>
+
     <label class="toggle"><input type="checkbox" id="follow" checked /> Keep aircraft centred</label>
+    <label class="toggle"><input type="checkbox" id="show-predict" checked /> Show predicted path</label>
     <label class="toggle"><input type="checkbox" id="animate" /> Animate radar loop <span id="frame-time" class="muted">latest</span></label>
     <label class="toggle">Radar opacity <input type="range" id="opacity" min="0" max="1" step="0.05" value="0.6" /></label>
 
@@ -51,5 +73,6 @@
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
   <script src="providers.js"></script>
   <script src="app.js"></script>
+  <script src="predict.js"></script>
 </body>
 </html>

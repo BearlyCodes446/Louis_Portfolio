@@ -394,6 +394,8 @@ async function poll() {
   const ageS = Math.round((Date.now() - flight.seenAt) / 1000);
   setStatus(`Tracking ${flight.callsign || flight.hex.toUpperCase()}, position ${ageS}s old.`);
 
+  if (typeof onFlightUpdate === "function") onFlightUpdate(flight, pos);
+
   try {
     setField("dbz", describeDbz(await radarValueAt(flight.lat, flight.lon)));
   } catch {
@@ -413,6 +415,7 @@ function startTracking(raw) {
     marker.remove();
     marker = null;
   }
+  if (typeof resetPrediction === "function") resetPrediction();
   const url = new URL(window.location.href);
   url.searchParams.set("flight", q);
   history.replaceState(null, "", url);
