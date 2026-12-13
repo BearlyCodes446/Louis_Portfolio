@@ -3,10 +3,12 @@ turbulence along that predicted path for now and the next hour.
 
 How the prediction works
 ------------------------
-1. Find the flight's route (origin / destination) from adsb.lol's route
-   database, or take it from the caller.
+1. Find the flight's route (origin / destination) from hexdb.io's route
+   table (adsb.lol's as a second source), or take it from the caller.
 2. Ask OpenSky for the last few days of departures from the origin and keep
-   the ones flying the same callsign. Airlines rotate aircraft, so each day
+   the ones flying the same callsign. OpenSky only serves history to signed-in
+   API clients (free account; set OPENSKY_CLIENT_ID / OPENSKY_CLIENT_SECRET).
+   Airlines rotate aircraft, so each day
    can be a different tail; matching on callsign + origin finds them all.
 3. Download each of those flights' tracks from OpenSky.
 4. Pick the historical track that passes closest to where the aircraft is
@@ -42,6 +44,7 @@ OPENSKY = "https://opensky-network.org/api"
 OPENSKY_TOKEN_URL = ("https://auth.opensky-network.org/auth/realms/opensky-network/"
                      "protocol/openid-connect/token")
 ADSBLOL_ROUTESET = "https://api.adsb.lol/api/0/routeset"
+HEXDB = "https://hexdb.io/api/v1"
 USER_AGENT = "turbulence-tracker/0.1 (portfolio project)"
 FT_PER_M = 3.28084
 CACHE_DIR = Path(__file__).resolve().parent / ".cache"
@@ -108,11 +111,29 @@ def _cached(key: str, fn: Callable[[], object], max_age_s: Optional[float] = Non
 # Route lookup
 # --------------------------------------------------------------------------
 
-def lookup_route(callsign: str, lat: float, lon: float, get_json: GetJson = http_get_json):
-    """Origin and destination for a callsign from adsb.lol's route database.
+def _hexdb_airport(icao: str, get_json: GetJson):
+    a = get_json(f"{HEXDB}/airport/icao/{icao}")
+    if not a or a.get("latitude") is None:
+        return None
+    return {"icao": a.get("icao", icao), "iata": a.get("iata"), "name": a.get("airport"),
+            "lat": float(a["latitude"]), "lon": float(a["longitude"])}
 
-    Returns {"origin": {icao, lat, lon, name}, "destination": {...}} or None.
-    """
+
+def lookup_route_hexdb(callsign: str, get_json: GetJson = http_get_json):
+    """Route from hexdb.io: {"flight": "KAL036", "route": "KATL-RKSI"}."""
+    rec = get_json(f"{HEXDB}/route/icao/{callsign.upper()}")
+    codes = (rec or {}).get("route") or ""
+    parts = [c for c in codes.split("-") if c]
+    if len(parts) < 2:
+        return None
+    o, d = _hexdb_airport(parts[0], get_json), _hexdb_airport(parts[-1], get_json)
+    if not (o and d):
+        return None
+    return {"origin": o, "destination": d, "source": "hexdb.io"}
+
+
+def lookup_route_adsblol(callsign: str, lat: float, lon: float, get_json: GetJson = http_get_json):
+    """Route from adsb.lol's routeset (POST). Empty for many long-haul flights."""
     body = {"planes": [{"callsign": callsign.upper(), "lat": lat, "lng": lon}]}
     data = get_json(ADSBLOL_ROUTESET, method="POST", body=body)
     if not data:
@@ -126,8 +147,32 @@ def lookup_route(callsign: str, lat: float, lon: float, get_json: GetJson = http
         return {"icao": a.get("icao"), "iata": a.get("iata"), "name": a.get("name"),
                 "lat": float(a["lat"]), "lon": float(a["lon"])}
 
-    return {"origin": ap(airports[0]), "destination": ap(airports[-1]),
-            "plausible": rec.get("plausible")}
+    return {"origin": ap(airports[0]), "destination": ap(airports[-1]), "source": "adsb.lol"}
+
+
+def lookup_route(callsign: str, lat: float, lon: float, get_json: GetJson = http_get_json,
+                 notes: Optional[list] = None):
+    """Origin and destination for a callsign: hexdb.io first, then adsb.lol.
+
+    Returns {"origin": {icao, iata, name, lat, lon}, "destination": {...}, "source"} or None.
+    """
+    for name, fn in (("hexdb.io", lambda: lookup_route_hexdb(callsign, get_json)),
+                     ("adsb.lol", lambda: lookup_route_adsblol(callsign, lat, lon, get_json))):
+        try:
+            r = fn()
+            if r:
+                return r
+            if notes is not None:
+                notes.append(f"{name} has no route for {callsign}")
+        except Exception as e:
+            if notes is not None:
+                notes.append(f"{name} route lookup failed: {type(e).__name__}")
+    return None
+
+
+def live_track(icao24: str, get_json: GetJson = http_get_json) -> pd.DataFrame:
+    """Today's flown track for an aircraft in the air (OpenSky, works anonymously)."""
+    return parse_track(get_json(f"{OPENSKY}/tracks/all", params={"icao24": icao24, "time": 0}))
 
 
 # --------------------------------------------------------------------------
@@ -252,8 +297,11 @@ def fetch_weather(lats, lons, cruise_ft, get_json: GetJson = http_get_json):
     from .parse import parse_pireps
 
     lat0, lon0, lat1, lon1 = _bbox(lats, lons)
+    # The API returns at most 400 reports, so narrow to turbulence reports
+    # (light or worse) within +-3000 ft of cruise.
     raw = get_json(f"{awc.BASE_URL}/pirep", params={
-        "format": "json", "age": 2, "bbox": f"{lat0:.1f},{lon0:.1f},{lat1:.1f},{lon1:.1f}"})
+        "format": "json", "age": 2, "bbox": f"{lat0:.1f},{lon0:.1f},{lat1:.1f},{lon1:.1f}",
+        "level": int(round(cruise_ft / 100)), "inten": "lgt"})
     pireps = parse_pireps(raw or [])
     advisories = awc.fetch_advisories(level_ft=cruise_ft)
     return pireps, advisories
@@ -263,7 +311,8 @@ def predict(callsign: str, lat: float, lon: float, alt_ft: float, gs_kt: float,
             now: Optional[pd.Timestamp] = None, origin: Optional[str] = None,
             destination: Optional[str] = None, history_days: int = 6,
             horizon_min: float = 60.0, get_json: GetJson = http_get_json,
-            weather: Optional[tuple] = None, use_cache: bool = True) -> dict:
+            weather: Optional[tuple] = None, use_cache: bool = True,
+            icao24: Optional[str] = None) -> dict:
     """Predicted path + turbulence outlook for a flight in progress.
 
     Returns a JSON-ready dict (see the README for the shape).
@@ -271,11 +320,7 @@ def predict(callsign: str, lat: float, lon: float, alt_ft: float, gs_kt: float,
     now = pd.Timestamp.now(tz="UTC") if now is None else pd.Timestamp(now).tz_convert("UTC")
     notes = []
 
-    route = None
-    try:
-        route = lookup_route(callsign, lat, lon, get_json)
-    except Exception as e:  # route lookup is best-effort
-        notes.append(f"route lookup failed: {type(e).__name__}")
+    route = lookup_route(callsign, lat, lon, get_json, notes)
     if origin or destination:
         route = route or {"origin": None, "destination": None}
         from .sources import airport
@@ -290,7 +335,13 @@ def predict(callsign: str, lat: float, lon: float, alt_ft: float, gs_kt: float,
             history = past_departures(route["origin"]["icao"], callsign, now, history_days,
                                       get_json, use_cache)
         except Exception as e:
-            notes.append(f"OpenSky history failed: {type(e).__name__}: {e}")
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            if status in (401, 403):
+                notes.append("OpenSky only serves past flights to signed-in API clients; set "
+                             "OPENSKY_CLIENT_ID and OPENSKY_CLIENT_SECRET (free account) to "
+                             "predict from history")
+            else:
+                notes.append(f"OpenSky history failed: {type(e).__name__}: {e}")
         for f in history[:5]:
             try:
                 mid = (f["first_seen"] + f["last_seen"]) // 2
@@ -316,6 +367,14 @@ def predict(callsign: str, lat: float, lon: float, alt_ft: float, gs_kt: float,
         return {"ok": False, "error": "no route or history for this flight", "notes": notes,
                 "route": route}
 
+    flown = []
+    if icao24:
+        try:
+            ft = live_track(icao24.lower(), get_json)
+            flown = [[round(a, 3), round(b, 3)] for a, b in zip(ft["lat"], ft["lon"])]
+        except Exception as e:
+            notes.append(f"flown track unavailable: {type(e).__name__}")
+
     if weather is None:
         weather = fetch_weather(plats, plons, alt_ft, get_json)
     pireps, advisories = weather
@@ -334,6 +393,7 @@ def predict(callsign: str, lat: float, lon: float, alt_ft: float, gs_kt: float,
         "route": route,
         "method": method,
         "path": [[round(a, 4), round(b, 4)] for a, b in zip(plats, plons)],
+        "flown": flown,
         "history": [{"icao24": m["icao24"],
                      "date": pd.Timestamp(m["first_seen"], unit="s", tz="UTC").strftime("%Y-%m-%d"),
                      "path": [[round(a, 3), round(b, 3)] for a, b in

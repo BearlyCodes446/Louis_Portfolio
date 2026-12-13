@@ -84,12 +84,25 @@ EAST = [(33.6, -84.4), (36.0, -84.0), (38.0, -84.5), (42.0, -86.0), (50.0, -95.0
 OVER = [(33.6, -84.4), (36.0, -85.0), (38.35, -85.88), (42.0, -88.0), (52.0, -100.0)]
 
 
+# Shapes below match live responses checked on 2026-12-13.
+HEXDB_AIRPORTS = {
+    "KATL": {"country_code": "US", "iata": "ATL", "icao": "KATL",
+             "airport": "Hartsfield-Jackson Atlanta International Airport",
+             "latitude": 33.6367, "longitude": -84.4281},
+    "RKSI": {"country_code": "KR", "iata": "ICN", "icao": "RKSI",
+             "airport": "Incheon International Airport", "latitude": 37.4633, "longitude": 126.44},
+}
+
+
 def fake_get_json(url, params=None, method="GET", body=None, timeout=30):
+    if url.endswith("/route/icao/KAL036"):
+        return {"flight": "KAL036", "route": "KATL-RKSI", "updatetime": 1317156744}
+    if "/airport/icao/" in url:
+        return HEXDB_AIRPORTS.get(url.rsplit("/", 1)[1])
     if url.endswith("/routeset"):
         assert body["planes"][0]["callsign"] == "KAL036"
-        return [{"callsign": "KAL036", "plausible": True, "_airports": [
-            {"icao": "KATL", "iata": "ATL", "name": "Atlanta", "lat": 33.6367, "lon": -84.4281},
-            {"icao": "RKSI", "iata": "ICN", "name": "Incheon", "lat": 37.4691, "lon": 126.451}]}]
+        # adsb.lol has no route for KAL036 (live answer on 2026-12-13)
+        return [{"callsign": "KAL036", "airport_codes": "unknown", "_airports": []}]
     if url.endswith("/flights/departure"):
         assert params["airport"] == "KATL"
         assert params["end"] - params["begin"] < 2 * 86400
@@ -155,4 +168,39 @@ def test_predict_falls_back_to_great_circle():
     out = predict("KAL036", 38.35, -85.88, 30000, 500, now=NOW, history_days=2,
                   get_json=no_history, weather=empty, use_cache=False)
     assert out["ok"] and out["method"]["kind"] == "great_circle"
-    assert out["path"][-1] == pytest.approx([37.4691, 126.451], abs=1e-3)
+    assert out["path"][-1] == pytest.approx([37.4633, 126.44], abs=1e-3)
+
+
+class _Forbidden(Exception):
+    class response:
+        status_code = 403
+
+
+def test_predict_explains_opensky_needs_an_account():
+    def anon(url, params=None, method="GET", body=None, timeout=30):
+        if "opensky" in url and "/flights/" in url:
+            raise _Forbidden("You cannot access historical flights")
+        return fake_get_json(url, params, method, body, timeout)
+    empty = (pd.DataFrame(columns=["lat", "lon", "alt_ft", "intensity", "obs_time"]),
+             pd.DataFrame())
+    out = predict("KAL036", 50.14, -92.32, 31400, 480, now=NOW, history_days=2,
+                  get_json=anon, weather=empty, use_cache=False)
+    assert out["ok"] and out["method"]["kind"] == "great_circle"
+    assert out["route"]["source"] == "hexdb.io"
+    assert any("OPENSKY_CLIENT_ID" in n for n in out["notes"])
+
+
+def test_lookup_route_falls_back_to_adsblol():
+    from turbulence_tracker.predicted_path import lookup_route
+
+    def no_hexdb(url, params=None, method="GET", body=None, timeout=30):
+        if "hexdb" in url:
+            return None
+        if url.endswith("/routeset"):
+            return [{"callsign": "KAL036", "_airports": [
+                {"icao": "KATL", "lat": 33.6, "lon": -84.4}, {"icao": "RKSI", "lat": 37.5, "lon": 126.4}]}]
+        raise AssertionError(url)
+    notes = []
+    r = lookup_route("KAL036", 40, -90, no_hexdb, notes)
+    assert r["source"] == "adsb.lol" and r["destination"]["icao"] == "RKSI"
+    assert notes == ["hexdb.io has no route for KAL036"]

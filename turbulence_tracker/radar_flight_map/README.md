@@ -35,7 +35,8 @@ used to read the callsign.
 Once the aircraft is found, the page asks `serve.py` for `/api/predict`, which
 runs `turbulence_tracker/predicted_path.py`:
 
-1. **Route.** It gets the origin and destination from adsb.lol's route database (KAL036: ATL → ICN).
+1. **Route.** It gets the origin and destination from hexdb.io's route table (KAL036: KATL-RKSI),
+   with adsb.lol's route database as a second source. adsb.lol has no entry for KAL036.
    You can override this with `&origin=KATL&dest=RKSI` in the page URL.
 2. **History.** It gets the last 6 days of OpenSky departures from the origin, keeps those
    flying the same callsign (a different tail most days), and downloads each one's track.
@@ -54,6 +55,23 @@ moderate-severe, magenta severe. It's thicker for the next 60 minutes, with a
 `+60 min` marker. The panel shows the risk level for the next hour and for the
 rest of the route, using the same ES/VaR tail measure as `score_route`. It also
 shows the strongest radar echo on the next hour of path, sampled from the NWS layer.
+
+**OpenSky needs a free account for step 2.** Anonymous access gets live tracks
+only; past flights answer 403 "You cannot access historical flights". Without an
+account, the page falls back to the great circle and says why. To turn history on:
+
+1. Sign up at opensky-network.org, open your Account page, and create an API client.
+2. Start the server with the client's credentials:
+
+   ```bash
+   # macOS / Linux
+   OPENSKY_CLIENT_ID=... OPENSKY_CLIENT_SECRET=... python serve.py
+   # Windows PowerShell
+   $env:OPENSKY_CLIENT_ID="..."; $env:OPENSKY_CLIENT_SECRET="..."; python serve.py
+   ```
+
+Today's flown track (thin white line) comes from OpenSky's live track, which
+works without an account.
 
 The prediction refreshes every 5 minutes. Past flights and tracks are cached in
 `turbulence_tracker/.cache/`, which keeps OpenSky usage low. Anonymous access

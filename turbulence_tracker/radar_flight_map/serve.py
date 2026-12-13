@@ -88,7 +88,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return self._send(500, json.dumps(msg).encode(), "application/json")
         try:
             out = predict(callsign, lat, lon, alt, gs, origin=q.get("origin"),
-                          destination=q.get("dest"))
+                          destination=q.get("dest"), icao24=q.get("hex"))
         except Exception as e:
             traceback.print_exc()
             msg = {"ok": False, "error": f"{type(e).__name__}: {e}"}
