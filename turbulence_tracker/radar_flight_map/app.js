@@ -40,11 +40,16 @@ const startOpacity = nws.opacity?.national ?? 0.6;
 
 const map = L.map("map", { worldCopyJump: true, zoomSnap: 0.25 }).setView([startLat, startLon], startZoom);
 
-L.tileLayer("https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png", {
-  attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/">CARTO</a>',
-  subdomains: "abcd",
-  maxZoom: 18,
+const ESRI = "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas";
+L.tileLayer(`${ESRI}/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}`, {
+  attribution: "Basemap &copy; Esri, HERE, Garmin, &copy; OpenStreetMap contributors",
+  maxZoom: 16,
 }).addTo(map);
+// Labels and state lines go above the radar so they stay readable.
+map.createPane("labels");
+map.getPane("labels").style.zIndex = 450;
+map.getPane("labels").style.pointerEvents = "none";
+L.tileLayer(`${ESRI}/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}`, { pane: "labels", maxZoom: 16 }).addTo(map);
 
 // ---------- radar (static latest frame, or an animated loop like radar.weather.gov) ----------
 
@@ -225,6 +230,38 @@ function addTrailPoint(f) {
 
 // ---------- radar value under the aircraft (WMS GetFeatureInfo) ----------
 
+// The NWS layer is pre-rendered RGB, so GetFeatureInfo returns a colour, not
+// dBZ. Map the colour back through the colour table radar.weather.gov uses for
+// this layer ("BNOB"): 20 steps of 5 dBZ from -25 to 75, each a linear ramp
+// from its first colour to its second.
+const BNOB_STEPS = [
+  [[141, 129, 128], [150, 145, 83]], [[150, 145, 83], [178, 178, 131]],
+  [[178, 178, 131], [210, 212, 180]], [[210, 212, 180], [176, 182, 180]],
+  [[176, 182, 180], [148, 155, 181]], [[148, 155, 181], [99, 118, 168]],
+  [[99, 118, 168], [67, 94, 159]], [[67, 94, 159], [94, 173, 207]],
+  [[94, 173, 207], [82, 214, 162]], [[82, 214, 162], [14, 214, 20]],
+  [[14, 214, 20], [11, 136, 15]], [[11, 136, 15], [9, 94, 9]],
+  [[9, 94, 9], [255, 226, 0]], [[255, 226, 0], [234, 179, 46]],
+  [[234, 179, 46], [255, 177, 0]], [[255, 0, 0], [162, 16, 17]],
+  [[162, 16, 17], [177, 0, 0]], [[255, 255, 255], [227, 116, 252]],
+  [[227, 116, 252], [255, 117, 255]], [[172, 0, 252], [89, 0, 210]],
+];
+const BNOB_MIN_DBZ = -25;
+const BNOB_STEP_DBZ = 5;
+
+function colourToDbz([r, g, b]) {
+  let best = { d: Infinity, dbz: null };
+  BNOB_STEPS.forEach(([c0, c1], i) => {
+    for (let k = 0; k <= 10; k++) {
+      const t = k / 10;
+      const c = [0, 1, 2].map((j) => c0[j] + (c1[j] - c0[j]) * t);
+      const d = (c[0] - r) ** 2 + (c[1] - g) ** 2 + (c[2] - b) ** 2;
+      if (d < best.d) best = { d, dbz: BNOB_MIN_DBZ + BNOB_STEP_DBZ * (i + t) };
+    }
+  });
+  return best.dbz;
+}
+
 async function radarValueAt(lat, lon) {
   const d = 0.05;
   const params = new URLSearchParams({
@@ -242,21 +279,34 @@ async function radarValueAt(lat, lon) {
     info_format: "application/json",
   });
   const data = await getJson(`${RADAR_WMS}?${params}`, 8000);
-  const props = data.features?.[0]?.properties;
-  if (!props) return null;
-  const v = Object.values(props).find((x) => typeof x === "number");
-  if (v == null || v < -30) return null; // no-data / below detection
-  return v;
+  const p = data.features?.[0]?.properties;
+  if (!p) return null;
+  if ("RED_BAND" in p) {
+    if (!p.ALPHA_BAND) return null; // transparent pixel: no echo
+    return colourToDbz([p.RED_BAND, p.GREEN_BAND, p.BLUE_BAND]);
+  }
+  const v = Object.values(p).find((x) => typeof x === "number");
+  return v == null || v < -30 ? null : v;
 }
 
 function describeDbz(v) {
-  if (v == null) return "none detected";
-  let label = "light";
+  if (v == null) return "no echo";
+  let label = "very light";
   if (v >= 50) label = "heavy / convective";
   else if (v >= 35) label = "moderate";
-  else if (v < 20) label = "very light";
-  return `${v.toFixed(0)} dBZ (${label})`;
+  else if (v >= 20) label = "light";
+  return `~${v.toFixed(0)} dBZ (${label})`;
 }
+
+// Draw the panel legend from the same table so it matches the map.
+(function drawLegend() {
+  const n = BNOB_STEPS.length;
+  const stops = BNOB_STEPS.flatMap(([c0, c1], i) => [
+    `rgb(${c0}) ${(i / n) * 100}%`,
+    `rgb(${c1}) ${((i + 1) / n) * 100}%`,
+  ]);
+  document.querySelector("#legend .bar").style.background = `linear-gradient(to right, ${stops.join(", ")})`;
+})();
 
 // ---------- panel ----------
 
@@ -307,8 +357,12 @@ function parseQuery(raw) {
 
 async function poll() {
   if (!query) return;
-  const { flight, errors } = await findFlight(query);
+  const { flight, errors, proxied } = await findFlight(query);
   if (!flight) {
+    if (errors.length && !proxied) {
+      setStatus("The flight feeds block direct browser requests. Start the page with `python serve.py` and open http://localhost:8000 instead.", true);
+      return;
+    }
     const why = errors.length ? ` Errors: ${errors.join("; ")}` : "";
     setStatus(`${query} isn't visible on any ADS-B feed right now (not airborne, or out of receiver range).${why}`, errors.length > 0);
     return;

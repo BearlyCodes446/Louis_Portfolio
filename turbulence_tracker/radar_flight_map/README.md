@@ -19,9 +19,9 @@ radar opacity and whether the loop is animating.
 | --- | --- | --- |
 | Radar | NWS/NCEP GeoServer WMS, layer `conus_bref_qcd` (MRMS quality-controlled base reflectivity), the same national layer radar.weather.gov draws | CONUS only. Refreshed every 2 minutes. Animates the last 10 frames when "Animate radar loop" is on. |
 | Radar value under the aircraft | WMS `GetFeatureInfo` on the same layer | Shown in dBZ with a light/moderate/heavy label. Falls back to "unavailable" if the request is blocked or the aircraft is outside CONUS. |
-| Aircraft position | adsb.lol, then airplanes.live, then OpenSky (all free, no key) | Polled every 15 seconds. The first feed that sees the aircraft wins. |
+| Aircraft position | adsb.lol, then OpenSky (both free, no key), through `serve.py` | Polled every 15 seconds. The first feed that sees the aircraft wins. |
 | Flight trail | Built in the browser from each poll | Saved in `localStorage` per aircraft, so a reload keeps the breadcrumb. |
-| Basemap | CARTO dark tiles (OpenStreetMap data) | |
+| Basemap | Esri World Dark Gray canvas, with labels and state lines drawn above the radar | |
 
 The plane icon rotates with the heading and is coloured by altitude
 (teal below 10,000 ft, yellow below 25,000 ft, white below 35,000 ft, lilac above).
@@ -32,15 +32,19 @@ used to read the callsign.
 
 ## Running it
 
-No build step. Any static server works:
+No build step and no dependencies beyond Python 3:
 
 ```bash
 cd turbulence_tracker/radar_flight_map
-python -m http.server 8000
+python serve.py
 # open http://localhost:8000/?flight=KAL036
 ```
 
-It also works from GitHub Pages.
+`serve.py` is needed because adsb.lol and OpenSky don't send CORS headers, so
+a browser page can't call them directly. It serves the page and forwards
+`/proxy/adsb.lol/...` and `/proxy/opensky/...` to those two hosts only. The NWS
+radar does allow browser requests, so the radar works on any static host (such
+as GitHub Pages), but the aircraft won't show there without the proxy.
 
 ## Limits
 

@@ -29,9 +29,6 @@ dd { margin: 0; font-variant-numeric: tabular-nums; text-align: right; }
 #legend { margin: 10px 0; }
 #legend .bar {
   height: 10px; border-radius: 3px; margin: 4px 0 2px;
-  background: linear-gradient(to right,
-    #04e9e7 0%, #019ff4 12%, #0300f4 22%, #02fd02 32%, #01c501 40%, #008e00 48%,
-    #fdf802 56%, #e5bc00 63%, #fd9500 70%, #fd0000 78%, #d40000 84%, #bc0000 89%, #f800fd 95%, #9854c6 100%);
 }
 #legend .ticks { display: flex; justify-content: space-between; font-size: 11px; color: #9aa5b5; }
 
