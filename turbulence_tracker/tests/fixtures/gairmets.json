@@ -1,0 +1,15 @@
+[
+  {
+    "tag": "1W", "forecastHour": 3, "issueTime": "2024-01-04T14:45:00Z",
+    "validTime": "2024-01-04T18:00:00Z", "product": "TANGO", "hazard": "TURB-HI",
+    "geometryType": "AREA", "base": "FL240", "top": "FL390", "dueTo": "JET STREAM",
+    "coords": [{"lat": "44.10", "lon": "-100.20"}, {"lat": "44.10", "lon": "-92.00"},
+               {"lat": "40.00", "lon": "-92.00"}, {"lat": "40.00", "lon": "-100.20"}]
+  },
+  {
+    "gairmetId": 778, "product": "tango", "issueTime": 1704379500, "validTime": 1704380400,
+    "fcstHour": 0, "hazard": "turb-lo", "base": null, "tops": 12000,
+    "dueTo": null, "geometryType": "Polygon",
+    "coords": [[-120.0, 37.0], [-116.0, 37.0], [-116.0, 34.0], [-120.0, 37.0]]
+  }
+]
