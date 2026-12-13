@@ -100,12 +100,21 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         return self._send(200, body, "application/json")
 
     def _send(self, status, body, content_type):
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            pass  # the browser reloaded or navigated away mid-request
+
+    def end_headers(self):
+        # Don't let the browser keep stale copies of the page's JS/CSS after a git pull.
+        if not self.path.startswith(("/proxy/", "/api/")):
+            self.send_header("Cache-Control", "no-cache")
+        super().end_headers()
 
 
 def main():
