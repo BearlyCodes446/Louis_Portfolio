@@ -46,6 +46,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return self._proxy()
         if self.path.startswith("/api/predict"):
             return self._predict()
+        if self.path.startswith("/api/turbulence"):
+            return self._layer("turbulence")
+        if self.path.startswith("/api/clouds"):
+            return self._layer("clouds")
         return super().do_GET()
 
     def _proxy(self):
@@ -97,6 +101,44 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if out.get("ok"):
             with _predict_lock:
                 _predict_cache[key] = (time.time(), body)
+        return self._send(200, body, "application/json")
+
+    def _layer(self, kind):
+        """/api/turbulence?lat0&lon0&lat1&lon1&alt  and  /api/clouds?lat&lon&alt"""
+        q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query))
+        try:
+            alt = float(q["alt"]) if q.get("alt") else None
+            if kind == "turbulence":
+                box = tuple(round(float(q[k]), 0) for k in ("lat0", "lon0", "lat1", "lon1"))
+                key = (kind, box, None if alt is None else round(alt, -3))
+                ttl = 300
+            else:
+                lat, lon = round(float(q["lat"]), 0), round(float(q["lon"]), 0)
+                key = (kind, lat, lon, round(alt or 35000, -3))
+                ttl = 900
+        except (KeyError, ValueError):
+            return self._send(400, b'{"ok":false,"error":"bad parameters"}', "application/json")
+
+        with _predict_lock:
+            hit = _predict_cache.get(key)
+        if hit and time.time() - hit[0] < ttl:
+            return self._send(200, hit[1], "application/json")
+        try:
+            if str(REPO_ROOT) not in sys.path:
+                sys.path.insert(0, str(REPO_ROOT))
+            if kind == "turbulence":
+                from turbulence_tracker.map_layers import turbulence_layer
+                out = turbulence_layer(box, alt)
+            else:
+                from turbulence_tracker.clouds import cloud_grid
+                out = cloud_grid(lat, lon, alt or 35000)
+        except Exception as e:
+            traceback.print_exc()
+            msg = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+            return self._send(502, json.dumps(msg).encode(), "application/json")
+        body = json.dumps(out, default=str).encode()
+        with _predict_lock:
+            _predict_cache[key] = (time.time(), body)
         return self._send(200, body, "application/json")
 
     def _send(self, status, body, content_type):

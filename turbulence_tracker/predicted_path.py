@@ -382,6 +382,24 @@ def predict(callsign: str, lat: float, lon: float, alt_ft: float, gs_kt: float,
                               speed_kt=gs_kt, horizon_min=horizon_min,
                               params=ScoringParams())
 
+    # Clouds at cruise level along the path, at each sample's ETA (model data,
+    # so this works over oceans where there's no radar).
+    seg_cloud = [None] * len(seg)
+    try:
+        from .clouds import cloud_cover_at
+        eta = seg["eta_min"].to_numpy()
+        idx = [i for i in range(len(seg)) if i % 4 == 0 and (np.isnan(eta[i]) or eta[i] <= 360)]
+        if idx:
+            times = [now + pd.Timedelta(minutes=0 if np.isnan(eta[i]) else float(eta[i])) for i in idx]
+            cc = cloud_cover_at(seg["mid_lat"].to_numpy()[idx], seg["mid_lon"].to_numpy()[idx],
+                                alt_ft, times=times, now=now, get_json=get_json)
+            vals = cc["cloud_pct"].to_numpy(dtype=float)
+            for k, i in enumerate(idx):
+                for j in range(i, min(i + 4, len(seg))):
+                    seg_cloud[j] = None if np.isnan(vals[k]) else round(float(vals[k]))
+    except Exception as e:
+        notes.append(f"clouds along path unavailable: {type(e).__name__}")
+
     hit = set()
     for labels in seg["advisories"]:
         hit.update(x for x in labels.split(", ") if x)
@@ -405,8 +423,9 @@ def predict(callsign: str, lat: float, lon: float, alt_ft: float, gs_kt: float,
                       "score": round(float(r.score), 2),
                       "pirep_score": round(float(r.pirep_score), 2),
                       "advisory_score": round(float(r.advisory_score), 2),
-                      "advisories": r.advisories}
-                     for r in seg.itertuples()],
+                      "advisories": r.advisories,
+                      "cloud_pct": seg_cloud[k]}
+                     for k, r in enumerate(seg.itertuples())],
         "summary": summary,
         "advisories_on_path": sorted(hit),
         "inputs": {"pireps": int(len(pireps)), "advisories": int(len(advisories))},

@@ -27,6 +27,7 @@
       <dt>Vertical rate</dt><dd data-f="vrate">-</dd>
       <dt>Heading</dt><dd data-f="track">-</dd>
       <dt>Radar under aircraft</dt><dd data-f="dbz">-</dd>
+      <dt data-f="clouds-label">Clouds at cruise</dt><dd data-f="clouds">-</dd>
       <dt>Data source</dt><dd data-f="source">-</dd>
       <dt>Last update</dt><dd data-f="updated">-</dd>
     </dl>
@@ -49,11 +50,17 @@
         <span><i class="dash" style="border-color:#ef5350"></i>mod-sev</span>
         <span><i class="dash" style="border-color:#e040fb"></i>severe</span>
         <span><i class="dash" style="border-color:#9aa5b5;opacity:.6"></i>past flights</span>
+        <span><svg width="12" height="11" viewBox="0 0 18 16"><path d="M9 1 L17 15 L1 15 Z" fill="#ffa726" stroke="#111"/></svg> pilot report</span>
+        <span><i class="box"></i>advisory area</span>
+        <span><i class="box cloud"></i>cloud at cruise</span>
       </div>
+      <div class="muted small">Move the mouse near the dashed path to magnify that stretch and see its ETA, score and clouds.</div>
     </section>
 
     <label class="toggle"><input type="checkbox" id="follow" checked /> Keep aircraft centred</label>
     <label class="toggle"><input type="checkbox" id="show-predict" checked /> Show predicted path</label>
+    <label class="toggle"><input type="checkbox" id="show-turb" checked /> Turbulence near cruise level <span id="turb-count" class="muted small"></span></label>
+    <label class="toggle"><input type="checkbox" id="show-clouds" checked /> Clouds at cruise level</label>
     <label class="toggle"><input type="checkbox" id="animate" /> Animate radar loop <span id="frame-time" class="muted">latest</span></label>
     <label class="toggle">Radar opacity <input type="range" id="opacity" min="0" max="1" step="0.05" value="0.6" /></label>
 
@@ -64,7 +71,8 @@
     </div>
 
     <p class="muted small">
-      Radar: NWS/NCEP MRMS base reflectivity (CONUS only).
+      Radar: NWS/NCEP MRMS base reflectivity (US) and ECCC GeoMet precipitation radar (Canada).
+      Turbulence: aviationweather.gov PIREPs, G-AIRMETs and SIGMETs. Clouds: Open-Meteo model cloud cover at flight level.
       Flights: community ADS-B feeds (adsb.lol, OpenSky), via serve.py.
       Not for navigation.
     </p>
@@ -74,5 +82,6 @@
   <script src="providers.js"></script>
   <script src="app.js"></script>
   <script src="predict.js"></script>
+  <script src="layers.js"></script>
 </body>
 </html>

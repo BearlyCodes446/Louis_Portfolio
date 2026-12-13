@@ -120,38 +120,75 @@ function showFrame(i) {
   $frameTime.textContent = t ? new Date(t).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "";
 }
 
-function stepAnimation() {
+// Each (re)start gets a generation number. A loop or a pending rebuild from an
+// older generation stops itself, so overlapping refreshes can't leave two
+// loops fighting or orphaned frames stuck on the map.
+let animGen = 0;
+
+function stepAnimation(gen) {
+  if (gen !== animGen || !frames.length) return;
   showFrame(frameIdx);
   const wait = frameIdx === frames.length - 1 ? ANIM_HOLD_MS : ANIM_FRAME_MS;
   frameIdx = (frameIdx + 1) % frames.length;
-  animTimer = setTimeout(stepAnimation, wait);
+  animTimer = setTimeout(() => stepAnimation(gen), wait);
+}
+
+function removeFrames(list) {
+  list.forEach((f) => map.removeLayer(f.layer));
 }
 
 function stopAnimation() {
+  animGen++;
   clearTimeout(animTimer);
-  frames.forEach((f) => map.removeLayer(f.layer));
+  removeFrames(frames);
   frames = [];
   $frameTime.textContent = "latest";
   liveRadar.setOpacity(radarOpacity);
 }
 
 async function startAnimation() {
-  stopAnimation();
+  const gen = ++animGen;
   let times;
   try {
     times = await loadRadarTimes();
   } catch (e) {
-    $frameTime.textContent = "latest (loop unavailable)";
+    if (gen === animGen && !frames.length) $frameTime.textContent = "latest (loop unavailable)";
     return;
   }
-  if (!$animate.checked || times.length < 2) return;
-  frames = times.map((time) => ({ time, layer: radarLayer(time).addTo(map) }));
+  if (gen !== animGen || !$animate.checked || times.length < 2) return;
+  // Build the new loop next to the old one and swap only once its frames have
+  // loaded, so the radar never blanks out during the 2-minute refresh.
+  const next = times.map((time) => ({ time, layer: radarLayer(time).addTo(map) }));
+  await Promise.race([
+    Promise.all(next.map((f) => new Promise((ok) => f.layer.once("load", ok)))),
+    new Promise((ok) => setTimeout(ok, 15000)),
+  ]);
+  if (gen !== animGen) {
+    removeFrames(next);
+    return;
+  }
+  clearTimeout(animTimer);
+  removeFrames(frames);
+  frames = next;
   liveRadar.setOpacity(0);
   frameIdx = 0;
-  stepAnimation();
+  stepAnimation(gen);
 }
 
+// Environment Canada radar (rain + snow rate) for where the NWS mosaic ends.
+// The plane leaves NWS coverage at the border; without this the map goes blank.
+const CANADA_WMS = "https://geo.weather.gc.ca/geomet";
+const CANADA_LAYERS = ["RADAR_1KM_RRAI", "RADAR_1KM_RSNO"];
+const canadaRadar = L.tileLayer.wms(CANADA_WMS, {
+  layers: CANADA_LAYERS.join(","),
+  format: "image/png",
+  transparent: true,
+  opacity: radarOpacity,
+  attribution: 'Canada radar: <a href="https://eccc-msc.github.io/open-data/">ECCC MSC GeoMet</a>',
+}).addTo(map);
+
 function refreshRadar() {
+  canadaRadar.setParams({ _t: Math.floor(Date.now() / RADAR_REFRESH_MS) });
   // Cache-bust so the browser pulls the newest mosaic frame, then rebuild the loop.
   liveRadar.setParams({ _t: Math.floor(Date.now() / RADAR_REFRESH_MS) });
   if ($animate.checked) startAnimation();
@@ -165,6 +202,7 @@ document.getElementById("opacity").addEventListener("input", (e) => {
   radarOpacity = parseFloat(e.target.value);
   if (frames.length) showFrame((frameIdx + frames.length - 1) % frames.length);
   else liveRadar.setOpacity(radarOpacity);
+  canadaRadar.setOpacity(radarOpacity);
 });
 
 // ---------- aircraft marker + trail ----------
@@ -298,6 +336,44 @@ function describeDbz(v) {
   return `~${v.toFixed(0)} dBZ (${label})`;
 }
 
+// Canadian radar gives precipitation rate, not dBZ. Returns e.g.
+// {kind: "snow", value: 0.4, unit: "cm/h", label: "Light"} or null if no echo,
+// undefined if the point is outside Canadian coverage.
+async function canadaRadarAt(lat, lon) {
+  const d = 0.05;
+  let best;
+  for (const layer of CANADA_LAYERS) {
+    const params = new URLSearchParams({
+      service: "WMS", version: "1.1.1", request: "GetFeatureInfo", layers: layer, query_layers: layer,
+      srs: "EPSG:4326", bbox: [lon - d, lat - d, lon + d, lat + d].join(","),
+      width: "101", height: "101", x: "50", y: "50", info_format: "application/json",
+    });
+    const data = await getJson(`${CANADA_WMS}?${params}`, 8000);
+    const p = data.features?.[0]?.properties;
+    if (!p) continue; // outside coverage for this layer
+    if (best === undefined) best = null;
+    if (p.value > 0) {
+      best = { kind: layer.endsWith("RSNO") ? "snow" : "rain", value: p.value,
+               unit: layer.endsWith("RSNO") ? "cm/h" : "mm/h", label: p.class };
+    }
+  }
+  return best;
+}
+
+// One readout for any point: NWS dBZ in the US, ECCC rate in Canada.
+async function describeRadarAt(lat, lon) {
+  try {
+    const v = await radarValueAt(lat, lon);
+    if (v != null) return describeDbz(v);
+  } catch { /* fall through to Canada */ }
+  try {
+    const c = await canadaRadarAt(lat, lon);
+    if (c) return `${c.kind} ${c.value} ${c.unit}${c.label ? ` (${c.label.toLowerCase()})` : ""}`;
+    if (c === null) return "no echo";
+  } catch { /* ignore */ }
+  return lat > 24 && lat < 50 && lon > -125 && lon < -66 ? "no echo" : "no radar coverage here";
+}
+
 // Draw the panel legend from the same table so it matches the map.
 (function drawLegend() {
   const n = BNOB_STEPS.length;
@@ -395,12 +471,9 @@ async function poll() {
   setStatus(`Tracking ${flight.callsign || flight.hex.toUpperCase()}, position ${ageS}s old.`);
 
   if (typeof onFlightUpdate === "function") onFlightUpdate(flight, pos);
+  if (typeof onLayersFlightUpdate === "function") onLayersFlightUpdate(flight);
 
-  try {
-    setField("dbz", describeDbz(await radarValueAt(flight.lat, flight.lon)));
-  } catch {
-    setField("dbz", "unavailable (outside CONUS radar or request blocked)");
-  }
+  setField("dbz", await describeRadarAt(flight.lat, flight.lon));
 }
 
 function startTracking(raw) {

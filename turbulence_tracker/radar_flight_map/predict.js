@@ -58,8 +58,82 @@ function fmtEta(min) {
   return `${Math.floor(min / 60)} h ${String(Math.round(min % 60)).padStart(2, "0")} min`;
 }
 
+// ---- Hover "magnifier" for the predicted path -------------------------------
+// Instead of needing the cursor exactly on a 3 px line, the nearest path
+// segment within HOVER_PX screen pixels is picked on every mouse move. That
+// stretch of path is redrawn thick, with a dot at the closest point and a card
+// showing its ETA, turbulence score, advisories and clouds.
+const HOVER_PX = 60;          // how far from the line the cursor may be
+const MAGNIFY_SEGS = 2;       // neighbours on each side drawn thick too
+let hoverSegs = [];           // [{a, b, s}] in drawing order
+const hoverLayer = L.layerGroup().addTo(map);
+const hoverCard = L.tooltip({ direction: "top", offset: [0, -14], className: "seg-card", opacity: 1 });
+let hoverIdx = -1;
+
+function scoreWord(x) {
+  return x >= 5 ? "severe" : x >= 3.5 ? "moderate-severe" : x >= 2 ? "moderate" : x >= 1 ? "light" : "smooth";
+}
+
+function segmentCard(s) {
+  const rows = [
+    `<b>${scoreWord(s.score)}</b> <span class="muted">score ${s.score.toFixed(1)} / 7</span>`,
+    `ETA ${s.eta_min != null ? "+" + fmtEta(s.eta_min) : "unknown"}`,
+    s.advisories ? `Advisory: ${s.advisories}` : null,
+    s.pirep_score > 0 ? `Pilot reports nearby: ${s.pirep_score.toFixed(1)}` : null,
+    s.cloud_pct != null ? `Cloud at cruise: ${Math.round(s.cloud_pct)}%` : null,
+  ];
+  return rows.filter(Boolean).join("<br>");
+}
+
+function clearHover() {
+  hoverLayer.clearLayers();
+  map.closeTooltip(hoverCard);
+  hoverIdx = -1;
+}
+
+function nearestSegment(pt) {
+  let best = null;
+  for (let i = 0; i < hoverSegs.length; i++) {
+    const { a, b } = hoverSegs[i];
+    const pa = map.latLngToContainerPoint(a), pb = map.latLngToContainerPoint(b);
+    const d = L.LineUtil.pointToSegmentDistance(pt, pa, pb);
+    if (d <= HOVER_PX && (!best || d < best.d)) best = { i, d, pa, pb };
+  }
+  return best;
+}
+
+map.on("mousemove", (e) => {
+  if (!hoverSegs.length || !map.hasLayer(predictLayer)) return;
+  const hit = nearestSegment(e.containerPoint);
+  if (!hit) { if (hoverIdx !== -1) clearHover(); return; }
+  const snapPt = L.LineUtil.closestPointOnSegment(e.containerPoint, hit.pa, hit.pb);
+  const snap = map.containerPointToLatLng(snapPt);
+  const seg = hoverSegs[hit.i];
+  if (hit.i !== hoverIdx) {
+    hoverIdx = hit.i;
+    hoverLayer.clearLayers();
+    const lo = Math.max(0, hit.i - MAGNIFY_SEGS), hi = Math.min(hoverSegs.length - 1, hit.i + MAGNIFY_SEGS);
+    for (let k = lo; k <= hi; k++) {
+      const g = hoverSegs[k];
+      L.polyline([g.a, g.b], {
+        color: scoreColour(g.s.score), weight: k === hit.i ? 12 : 8, opacity: k === hit.i ? 1 : 0.8,
+        lineCap: "round", interactive: false,
+      }).addTo(hoverLayer);
+    }
+    hoverCard.setContent(segmentCard(seg.s));
+  }
+  hoverLayer.eachLayer((l) => { if (l instanceof L.CircleMarker) hoverLayer.removeLayer(l); });
+  L.circleMarker(snap, { radius: 6, color: "#fff", weight: 2, fillColor: scoreColour(seg.s.score),
+                         fillOpacity: 1, interactive: false }).addTo(hoverLayer);
+  hoverCard.setLatLng(snap);
+  if (!map.hasLayer(hoverCard)) hoverCard.addTo(map);
+});
+map.on("mouseout zoomstart movestart", clearHover);
+
 function drawPrediction(data, refLon) {
   predictLayer.clearLayers();
+  hoverSegs = [];
+  clearHover();
   if (!$showPredict.checked) return;
 
   if (data.flown?.length > 1) {
@@ -81,13 +155,11 @@ function drawPrediction(data, refLon) {
     const [a, b] = unwrap([s.start, s.end], prev);
     prev = b[1];
     const soon = s.eta_min != null && s.eta_min <= horizon;
-    const tip = [`ETA ${fmtEta(s.eta_min)}`, `score ${s.score.toFixed(1)} / 7`,
-                 s.advisories ? `in ${s.advisories}` : null,
-                 s.pirep_score > 0 ? `PIREPs ${s.pirep_score.toFixed(1)}` : null].filter(Boolean).join(" · ");
     L.polyline([a, b], {
       color: scoreColour(s.score), weight: soon ? 4.5 : 3, opacity: soon ? 0.95 : 0.75,
-      dashArray: "10 8", lineCap: "butt",
-    }).bindTooltip(tip, { sticky: true }).addTo(predictLayer);
+      dashArray: "10 8", lineCap: "butt", interactive: false,
+    }).addTo(predictLayer);
+    hoverSegs.push({ a: L.latLng(a), b: L.latLng(b), s });
     if (!horizonMark && s.eta_min != null && s.eta_min >= horizon) horizonMark = a;
   }
   if (horizonMark) {
@@ -146,7 +218,19 @@ async function radarAhead(data) {
     }
   }));
   const ok = vals.filter((x) => x.v !== undefined);
-  if (!ok.length) return setP("radar-ahead", "unavailable (outside CONUS)");
+  if (!ok.length || ok.every((x) => x.v == null)) {
+    // Outside NWS coverage: try Canadian radar along the same points.
+    const ca = await Promise.all(picks.map(async (s) => {
+      try { return { s, c: await canadaRadarAt(s.start[0], s.start[1]) }; } catch { return { s, c: undefined }; }
+    }));
+    const hits = ca.filter((x) => x.c);
+    if (hits.length) {
+      const w = hits.reduce((a, b) => (b.c.value > a.c.value ? b : a));
+      return setP("radar-ahead", `${w.c.kind} ${w.c.value} ${w.c.unit} in ${fmtEta(w.s.eta_min)} (Canada radar)`);
+    }
+    if (ca.some((x) => x.c === null) || ok.length) return setP("radar-ahead", "no echoes on the next hour of path");
+    return setP("radar-ahead", "no radar coverage on the next hour of path");
+  }
   const best = ok.reduce((a, b) => ((b.v ?? -99) > (a.v ?? -99) ? b : a));
   setP("radar-ahead", best.v == null ? "no echoes on the next hour of path"
     : `max ${describeDbz(best.v)} in ${fmtEta(best.s.eta_min)}`);
