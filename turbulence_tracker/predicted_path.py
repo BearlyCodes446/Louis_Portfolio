@@ -1,0 +1,354 @@
+"""Predict where a flight goes next from its own recent history, and score
+turbulence along that predicted path for now and the next hour.
+
+How the prediction works
+------------------------
+1. Find the flight's route (origin / destination) from adsb.lol's route
+   database, or take it from the caller.
+2. Ask OpenSky for the last few days of departures from the origin and keep
+   the ones flying the same callsign. Airlines rotate aircraft, so each day
+   can be a different tail; matching on callsign + origin finds them all.
+3. Download each of those flights' tracks from OpenSky.
+4. Pick the historical track that passes closest to where the aircraft is
+   now (smallest cross-track miss). From its nearest point onwards, that
+   track is the predicted path. Same flight number, same departure, similar
+   time of day: the best simple predictor of the routing ATC will give.
+5. If no history is available, fall back to the great circle from the
+   current position to the destination.
+
+The predicted path is then scored with risk.score_path, using live PIREPs and
+turbulence advisories (SIGMET, international SIGMET, AIRMET, G-AIRMET) from
+aviationweather.gov, with each advisory checked at the segment's ETA.
+
+Network access is isolated in small functions taking a `get_json` callable,
+so the logic is testable offline with saved responses.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+from typing import Callable, Optional
+
+import numpy as np
+import pandas as pd
+
+from .geo import great_circle_points, haversine_nm
+from .risk import ScoringParams, score_path
+
+OPENSKY = "https://opensky-network.org/api"
+OPENSKY_TOKEN_URL = ("https://auth.opensky-network.org/auth/realms/opensky-network/"
+                     "protocol/openid-connect/token")
+ADSBLOL_ROUTESET = "https://api.adsb.lol/api/0/routeset"
+USER_AGENT = "turbulence-tracker/0.1 (portfolio project)"
+FT_PER_M = 3.28084
+CACHE_DIR = Path(__file__).resolve().parent / ".cache"
+
+GetJson = Callable[..., object]
+
+
+# --------------------------------------------------------------------------
+# HTTP (thin, swappable)
+# --------------------------------------------------------------------------
+
+_token = {"value": None, "expires": 0.0}
+
+
+def _opensky_headers():
+    """Bearer token if OPENSKY_CLIENT_ID / OPENSKY_CLIENT_SECRET are set.
+
+    Anonymous access works too but has a small daily credit budget.
+    """
+    cid, secret = os.environ.get("OPENSKY_CLIENT_ID"), os.environ.get("OPENSKY_CLIENT_SECRET")
+    headers = {"User-Agent": USER_AGENT}
+    if not (cid and secret):
+        return headers
+    if _token["value"] is None or time.time() > _token["expires"] - 60:
+        import requests
+        r = requests.post(OPENSKY_TOKEN_URL, timeout=20, data={
+            "grant_type": "client_credentials", "client_id": cid, "client_secret": secret})
+        r.raise_for_status()
+        body = r.json()
+        _token["value"] = body["access_token"]
+        _token["expires"] = time.time() + float(body.get("expires_in", 1800))
+    headers["Authorization"] = f"Bearer {_token['value']}"
+    return headers
+
+
+def http_get_json(url, params=None, method="GET", body=None, timeout=30):
+    """Default network layer. Returns parsed JSON, or None on 404/204."""
+    import requests
+    headers = _opensky_headers() if url.startswith(OPENSKY) else {"User-Agent": USER_AGENT}
+    if method == "POST":
+        r = requests.post(url, json=body, headers=headers, timeout=timeout)
+    else:
+        r = requests.get(url, params=params, headers=headers, timeout=timeout)
+    if r.status_code in (204, 404) or not r.content:
+        return None
+    r.raise_for_status()
+    return r.json()
+
+
+def _cached(key: str, fn: Callable[[], object], max_age_s: Optional[float] = None):
+    """Tiny on-disk JSON cache. Past flights and tracks never change, so they
+    are kept indefinitely; this keeps OpenSky credit use low."""
+    CACHE_DIR.mkdir(exist_ok=True)
+    path = CACHE_DIR / (key.replace("/", "_") + ".json")
+    if path.exists() and (max_age_s is None or time.time() - path.stat().st_mtime < max_age_s):
+        return json.loads(path.read_text())
+    value = fn()
+    if value is not None:
+        path.write_text(json.dumps(value))
+    return value
+
+
+# --------------------------------------------------------------------------
+# Route lookup
+# --------------------------------------------------------------------------
+
+def lookup_route(callsign: str, lat: float, lon: float, get_json: GetJson = http_get_json):
+    """Origin and destination for a callsign from adsb.lol's route database.
+
+    Returns {"origin": {icao, lat, lon, name}, "destination": {...}} or None.
+    """
+    body = {"planes": [{"callsign": callsign.upper(), "lat": lat, "lng": lon}]}
+    data = get_json(ADSBLOL_ROUTESET, method="POST", body=body)
+    if not data:
+        return None
+    rec = data[0] if isinstance(data, list) else data
+    airports = rec.get("_airports") or []
+    if len(airports) < 2:
+        return None
+
+    def ap(a):
+        return {"icao": a.get("icao"), "iata": a.get("iata"), "name": a.get("name"),
+                "lat": float(a["lat"]), "lon": float(a["lon"])}
+
+    return {"origin": ap(airports[0]), "destination": ap(airports[-1]),
+            "plausible": rec.get("plausible")}
+
+
+# --------------------------------------------------------------------------
+# History from OpenSky
+# --------------------------------------------------------------------------
+
+def past_departures(origin_icao: str, callsign: str, now: pd.Timestamp, days: int = 6,
+                    get_json: GetJson = http_get_json, use_cache: bool = True):
+    """Past flights with this callsign departing origin, newest first.
+
+    OpenSky's departure endpoint takes at most 2 days per call and is only
+    filled in overnight, so this walks back in 2-day windows ending yesterday.
+    Each item: {icao24, callsign, first_seen, last_seen, arrival}.
+    """
+    want = callsign.strip().upper()
+    end_day = (now.normalize() - pd.Timedelta(seconds=1))
+    out = []
+    for k in range(0, days, 2):
+        hi = end_day - pd.Timedelta(days=k)
+        lo = (hi - pd.Timedelta(days=2)) + pd.Timedelta(seconds=1)
+        b, e = int(lo.timestamp()), int(hi.timestamp())
+        key = f"dep_{origin_icao}_{b}_{e}"
+
+        def fetch(b=b, e=e):
+            return get_json(f"{OPENSKY}/flights/departure",
+                            params={"airport": origin_icao, "begin": b, "end": e}) or []
+
+        rows = _cached(key, fetch) if use_cache else fetch()
+        for r in rows or []:
+            if (r.get("callsign") or "").strip().upper() != want:
+                continue
+            out.append({"icao24": r["icao24"], "callsign": want,
+                        "first_seen": int(r["firstSeen"]), "last_seen": int(r["lastSeen"]),
+                        "arrival": r.get("estArrivalAirport")})
+    out.sort(key=lambda f: f["first_seen"], reverse=True)
+    return out
+
+
+def parse_track(raw) -> pd.DataFrame:
+    """OpenSky /tracks JSON -> DataFrame(time, lat, lon, alt_ft, on_ground)."""
+    cols = ["time", "lat", "lon", "alt_ft", "on_ground"]
+    if not raw or not raw.get("path"):
+        return pd.DataFrame(columns=cols)
+    rows = []
+    for p in raw["path"]:
+        t, lat, lon, alt_m = p[0], p[1], p[2], p[3]
+        if lat is None or lon is None:
+            continue
+        rows.append([t, float(lat), float(lon),
+                     np.nan if alt_m is None else alt_m * FT_PER_M, bool(p[5]) if len(p) > 5 else False])
+    return pd.DataFrame(rows, columns=cols)
+
+
+def fetch_track(icao24: str, at_time: int, get_json: GetJson = http_get_json,
+                use_cache: bool = True) -> pd.DataFrame:
+    key = f"track_{icao24}_{at_time}"
+
+    def fetch():
+        return get_json(f"{OPENSKY}/tracks/all", params={"icao24": icao24, "time": at_time})
+
+    return parse_track(_cached(key, fetch) if use_cache else fetch())
+
+
+# --------------------------------------------------------------------------
+# Prediction
+# --------------------------------------------------------------------------
+
+def nearest_point(track: pd.DataFrame, lat: float, lon: float):
+    """(index, distance nm) of the track vertex closest to (lat, lon)."""
+    d = haversine_nm(track["lat"].to_numpy(), track["lon"].to_numpy(), lat, lon)
+    i = int(np.argmin(d))
+    return i, float(d[i])
+
+
+def choose_reference(tracks: list, lat: float, lon: float, max_miss_nm: float = 150.0):
+    """Pick the historical track passing closest to the current position.
+
+    tracks: list of (meta dict, DataFrame). Returns (meta, track, idx, miss_nm)
+    or None if no track comes within max_miss_nm.
+    """
+    best = None
+    for meta, tr in tracks:
+        if len(tr) < 2:
+            continue
+        i, miss = nearest_point(tr, lat, lon)
+        if i >= len(tr) - 1:
+            continue  # nearest point is the end of the track: nothing ahead
+        if best is None or miss < best[3]:
+            best = (meta, tr, i, miss)
+    if best is None or best[3] > max_miss_nm:
+        return None
+    return best
+
+
+def remaining_path(track: pd.DataFrame, idx: int, lat: float, lon: float):
+    """Current position, then the reference track from the vertex after idx."""
+    ahead = track.iloc[idx + 1:]
+    return (np.concatenate([[lat], ahead["lat"].to_numpy()]),
+            np.concatenate([[lon], ahead["lon"].to_numpy()]))
+
+
+def great_circle_path(lat, lon, dest_lat, dest_lon, step_nm=50.0):
+    dist = float(haversine_nm(lat, lon, dest_lat, dest_lon))
+    n = max(2, int(np.ceil(dist / step_nm)) + 1)
+    return great_circle_points(lat, lon, dest_lat, dest_lon, n)
+
+
+def _bbox(lats, lons, pad=2.0):
+    lons = np.asarray(lons, dtype=float)
+    # unwrap so a Pacific crossing doesn't produce a box spanning the globe
+    lons = np.degrees(np.unwrap(np.radians(lons)))
+    lo_lon, hi_lon = lons.min() - pad, lons.max() + pad
+    if hi_lon - lo_lon >= 360 or lo_lon < -180 or hi_lon > 180:
+        lo_lon, hi_lon = -180.0, 180.0
+    return (max(-90.0, float(np.min(lats)) - pad), float(lo_lon),
+            min(90.0, float(np.max(lats)) + pad), float(hi_lon))
+
+
+def fetch_weather(lats, lons, cruise_ft, get_json: GetJson = http_get_json):
+    """Live PIREPs near the path and all current turbulence advisories."""
+    from . import fetch as awc
+    from .parse import parse_pireps
+
+    lat0, lon0, lat1, lon1 = _bbox(lats, lons)
+    raw = get_json(f"{awc.BASE_URL}/pirep", params={
+        "format": "json", "age": 2, "bbox": f"{lat0:.1f},{lon0:.1f},{lat1:.1f},{lon1:.1f}"})
+    pireps = parse_pireps(raw or [])
+    advisories = awc.fetch_advisories(level_ft=cruise_ft)
+    return pireps, advisories
+
+
+def predict(callsign: str, lat: float, lon: float, alt_ft: float, gs_kt: float,
+            now: Optional[pd.Timestamp] = None, origin: Optional[str] = None,
+            destination: Optional[str] = None, history_days: int = 6,
+            horizon_min: float = 60.0, get_json: GetJson = http_get_json,
+            weather: Optional[tuple] = None, use_cache: bool = True) -> dict:
+    """Predicted path + turbulence outlook for a flight in progress.
+
+    Returns a JSON-ready dict (see the README for the shape).
+    """
+    now = pd.Timestamp.now(tz="UTC") if now is None else pd.Timestamp(now).tz_convert("UTC")
+    notes = []
+
+    route = None
+    try:
+        route = lookup_route(callsign, lat, lon, get_json)
+    except Exception as e:  # route lookup is best-effort
+        notes.append(f"route lookup failed: {type(e).__name__}")
+    if origin or destination:
+        route = route or {"origin": None, "destination": None}
+        from .sources import airport
+        for key, code in (("origin", origin), ("destination", destination)):
+            if code:
+                c, la, lo = airport(code)
+                route[key] = {"icao": c, "lat": la, "lon": lo, "name": None, "iata": None}
+
+    history, tracks = [], []
+    if route and route.get("origin"):
+        try:
+            history = past_departures(route["origin"]["icao"], callsign, now, history_days,
+                                      get_json, use_cache)
+        except Exception as e:
+            notes.append(f"OpenSky history failed: {type(e).__name__}: {e}")
+        for f in history[:5]:
+            try:
+                mid = (f["first_seen"] + f["last_seen"]) // 2
+                tracks.append((f, fetch_track(f["icao24"], mid, get_json, use_cache)))
+            except Exception as e:
+                notes.append(f"track {f['icao24']} failed: {type(e).__name__}")
+    else:
+        notes.append("origin airport unknown, so no history lookup")
+
+    ref = choose_reference(tracks, lat, lon)
+    if ref is not None:
+        meta, tr, idx, miss = ref
+        plats, plons = remaining_path(tr, idx, lat, lon)
+        method = {"kind": "history", "icao24": meta["icao24"],
+                  "date": pd.Timestamp(meta["first_seen"], unit="s", tz="UTC").strftime("%Y-%m-%d"),
+                  "miss_nm": round(miss, 1), "flights_found": len(history)}
+    elif route and route.get("destination"):
+        d = route["destination"]
+        plats, plons = great_circle_path(lat, lon, d["lat"], d["lon"])
+        method = {"kind": "great_circle", "flights_found": len(history)}
+        notes.append("no usable historical track; using the great circle to the destination")
+    else:
+        return {"ok": False, "error": "no route or history for this flight", "notes": notes,
+                "route": route}
+
+    if weather is None:
+        weather = fetch_weather(plats, plons, alt_ft, get_json)
+    pireps, advisories = weather
+    seg, summary = score_path(plats, plons, alt_ft, pireps, advisories, now=now,
+                              speed_kt=gs_kt, horizon_min=horizon_min,
+                              params=ScoringParams())
+
+    hit = set()
+    for labels in seg["advisories"]:
+        hit.update(x for x in labels.split(", ") if x)
+
+    return {
+        "ok": True,
+        "generated": now.isoformat(),
+        "callsign": callsign.upper(),
+        "route": route,
+        "method": method,
+        "path": [[round(a, 4), round(b, 4)] for a, b in zip(plats, plons)],
+        "history": [{"icao24": m["icao24"],
+                     "date": pd.Timestamp(m["first_seen"], unit="s", tz="UTC").strftime("%Y-%m-%d"),
+                     "path": [[round(a, 3), round(b, 3)] for a, b in
+                              zip(t["lat"].to_numpy()[::2], t["lon"].to_numpy()[::2])]}
+                    for m, t in tracks if len(t)],
+        "segments": [{"start": [round(r.start_lat, 4), round(r.start_lon, 4)],
+                      "end": [round(r.end_lat, 4), round(r.end_lon, 4)],
+                      "eta_min": None if np.isnan(r.eta_min) else round(float(r.eta_min), 1),
+                      "score": round(float(r.score), 2),
+                      "pirep_score": round(float(r.pirep_score), 2),
+                      "advisory_score": round(float(r.advisory_score), 2),
+                      "advisories": r.advisories}
+                     for r in seg.itertuples()],
+        "summary": summary,
+        "advisories_on_path": sorted(hit),
+        "inputs": {"pireps": int(len(pireps)), "advisories": int(len(advisories))},
+        "notes": notes,
+    }

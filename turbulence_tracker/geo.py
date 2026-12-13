@@ -96,3 +96,53 @@ def point_in_polygon(lat, lon, poly_lats, poly_lons):
                 inside = not inside
         j = i
     return inside
+
+
+def path_length_nm(lats, lons):
+    """Cumulative along-path distance (nm) at each vertex of a polyline."""
+    lats = np.asarray(lats, dtype=float)
+    lons = np.asarray(lons, dtype=float)
+    if lats.size == 0:
+        return np.zeros(0)
+    legs = haversine_nm(lats[:-1], lons[:-1], lats[1:], lons[1:])
+    return np.concatenate([[0.0], np.cumsum(legs)])
+
+
+def interpolate_path(lats, lons, dist_nm):
+    """Points at the given along-path distances, slerping within each leg."""
+    lats = np.asarray(lats, dtype=float)
+    lons = np.asarray(lons, dtype=float)
+    cum = path_length_nm(lats, lons)
+    dist = np.clip(np.asarray(dist_nm, dtype=float), 0.0, cum[-1])
+    vec = _to_unit_vectors(lats, lons)
+    leg = np.clip(np.searchsorted(cum, dist, side="right") - 1, 0, len(cum) - 2)
+    span = cum[leg + 1] - cum[leg]
+    t = np.where(span > 0, (dist - cum[leg]) / np.where(span > 0, span, 1.0), 0.0)
+    a, b = vec[leg], vec[leg + 1]
+    omega = np.arccos(np.clip(np.einsum("ij,ij->i", a, b), -1.0, 1.0))
+    small = omega < 1e-12
+    s = np.where(small, 1.0, np.sin(omega))
+    wa = np.where(small, 1 - t, np.sin((1 - t) * omega) / s)
+    wb = np.where(small, t, np.sin(t * omega) / s)
+    return _to_latlon(wa[:, None] * a + wb[:, None] * b)
+
+
+def path_segments(lats, lons, segment_nm=25.0):
+    """Split an arbitrary polyline (e.g. a flown track) into ~segment_nm pieces.
+
+    Same output keys as route_segments, so the scorers work on either.
+    """
+    cum = path_length_nm(lats, lons)
+    total = float(cum[-1]) if cum.size else 0.0
+    n_seg = max(1, int(np.ceil(total / segment_nm)))
+    seg_len = total / n_seg
+    marks = np.arange(2 * n_seg + 1) * (seg_len / 2)
+    plats, plons = interpolate_path(lats, lons, marks)
+    return {
+        "start_lat": plats[0:-1:2], "start_lon": plons[0:-1:2],
+        "end_lat": plats[2::2], "end_lon": plons[2::2],
+        "mid_lat": plats[1::2], "mid_lon": plons[1::2],
+        "length_nm": np.full(n_seg, seg_len),
+        "along_track_nm": (np.arange(n_seg) + 0.5) * seg_len,
+        "total_nm": total,
+    }

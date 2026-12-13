@@ -7,12 +7,21 @@ call them straight from the browser. This server hosts the page and forwards
     python serve.py            # http://localhost:8000/?flight=KAL036
     python serve.py --port 9000
 
-Standard library only.
+It also serves /api/predict, which runs the turbulence_tracker package
+(predicted path from the flight's history + turbulence along it). That part
+needs numpy, pandas and requests (turbulence_tracker/requirements.txt); the
+map and live position work with the standard library alone.
 """
 
 import argparse
 import http.server
+import json
+import sys
+import threading
+import time
+import traceback
 import urllib.error
+import urllib.parse
 import urllib.request
 from functools import partial
 from pathlib import Path
@@ -21,6 +30,10 @@ FEEDS = {
     "adsb.lol": "https://api.adsb.lol",
     "opensky": "https://opensky-network.org",
 }
+REPO_ROOT = Path(__file__).resolve().parents[2]
+PREDICT_TTL_S = 300  # recompute the predicted path at most every 5 minutes
+_predict_cache = {}
+_predict_lock = threading.Lock()
 USER_AGENT = "radar-flight-map/1.0 (+https://github.com/BearlyCodes446/Louis_Portfolio)"
 TIMEOUT_S = 20
 
@@ -31,6 +44,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return self._send(200, b'{"ok":true}', "application/json")
         if self.path.startswith("/proxy/"):
             return self._proxy()
+        if self.path.startswith("/api/predict"):
+            return self._predict()
         return super().do_GET()
 
     def _proxy(self):
@@ -48,6 +63,41 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return self._send(e.code, e.read(), e.headers.get("Content-Type", "text/plain"))
         except (urllib.error.URLError, TimeoutError) as e:
             return self._send(502, f'{{"error":"{type(e).__name__}"}}'.encode(), "application/json")
+
+    def _predict(self):
+        q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query))
+        try:
+            callsign = q["callsign"].strip().upper()
+            lat, lon = float(q["lat"]), float(q["lon"])
+            alt, gs = float(q.get("alt") or 35000), float(q.get("gs") or 0)
+        except (KeyError, ValueError):
+            return self._send(400, b'{"ok":false,"error":"need callsign, lat, lon"}', "application/json")
+
+        key = (callsign, q.get("origin"), q.get("dest"))
+        with _predict_lock:
+            hit = _predict_cache.get(key)
+        if hit and time.time() - hit[0] < PREDICT_TTL_S and not q.get("refresh"):
+            return self._send(200, hit[1], "application/json")
+
+        try:
+            if str(REPO_ROOT) not in sys.path:
+                sys.path.insert(0, str(REPO_ROOT))
+            from turbulence_tracker.predicted_path import predict
+        except ImportError as e:
+            msg = {"ok": False, "error": f"predicted path needs numpy, pandas and requests ({e})"}
+            return self._send(500, json.dumps(msg).encode(), "application/json")
+        try:
+            out = predict(callsign, lat, lon, alt, gs, origin=q.get("origin"),
+                          destination=q.get("dest"))
+        except Exception as e:
+            traceback.print_exc()
+            msg = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+            return self._send(502, json.dumps(msg).encode(), "application/json")
+        body = json.dumps(out, default=str).encode()
+        if out.get("ok"):
+            with _predict_lock:
+                _predict_cache[key] = (time.time(), body)
+        return self._send(200, body, "application/json")
 
     def _send(self, status, body, content_type):
         self.send_response(status)
