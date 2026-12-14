@@ -17,9 +17,12 @@ radar opacity and whether the loop is animating.
 
 | Layer | Source | Notes |
 | --- | --- | --- |
-| Radar | NWS/NCEP GeoServer WMS, layer `conus_bref_qcd` (MRMS quality-controlled base reflectivity), the same national layer radar.weather.gov draws | CONUS only. Refreshed every 2 minutes. Animates the last 10 frames when "Animate radar loop" is on. |
-| Radar value under the aircraft | WMS `GetFeatureInfo` on the same layer | Shown in dBZ with a light/moderate/heavy label. Falls back to "unavailable" if the request is blocked or the aircraft is outside CONUS. |
-| Aircraft position | adsb.lol, then OpenSky (both free, no key), through `serve.py` | Polled every 15 seconds. The first feed that sees the aircraft wins. |
+| Radar (US) | NWS/NCEP GeoServer WMS, layer `conus_bref_qcd` (MRMS quality-controlled base reflectivity), the same national layer radar.weather.gov draws | CONUS only. Refreshed every 2 minutes. Animates the last 10 frames when "Animate radar loop" is on; new frames are loaded off-screen and swapped in only once they've drawn, so the radar never blanks during a refresh. |
+| Radar (Canada) | Environment Canada GeoMet WMS, layers `RADAR_1KM_RRAI` (rain) and `RADAR_1KM_RSNO` (snow) | Fills the gap once a flight leaves the US. Shares the opacity slider. |
+| Radar value under the aircraft | WMS `GetFeatureInfo` on the NWS layer, then on GeoMet | NWS gives dBZ; GeoMet gives a rain rate (mm/h) or snow rate (cm/h). Says "no radar coverage here" over oceans. |
+| Turbulence near cruise level | `serve.py /api/turbulence`: aviationweather.gov PIREPs (last 2 h) and G-AIRMET / SIGMET / international SIGMET areas | Only areas whose altitude band is within 4,000 ft of the aircraft's level and valid now or in the next 3 hours. Areas are coloured by severity (dashed = forecast, not yet valid); pilot reports are triangles. Reloads when the map moves and every 5 minutes. |
+| Clouds at cruise level | `serve.py /api/clouds`: Open-Meteo GFS/ICON pressure-level cloud cover | The aircraft altitude is turned into a pressure level with the ICAO standard atmosphere (FL350 is about 238 hPa) and cloud cover is interpolated between the two model levels around it, on a 1 degree grid about 8 degrees across the aircraft. White shading = more cloud. The side panel shows the value at the aircraft. Model data, not an observation. |
+| Aircraft position | adsb.lol, then [adsb.fi](https://adsb.fi) open data, then OpenSky (all free, no key), through `serve.py` | Polled every 15 seconds; the first feed that sees the aircraft wins. OpenSky is asked at most once a minute. `serve.py` caches answers for a few seconds and, when a feed answers 429 Too Many Requests, leaves it alone until its Retry-After time (OpenSky: `X-Rate-Limit-Retry-After-Seconds`, default 5 min); the page says the feed is paused rather than showing an error. With `OPENSKY_CLIENT_ID`/`SECRET` set, the proxy also signs in to OpenSky for its larger allowance. adsb.fi data is for personal, non-commercial use. |
 | Flight trail | Built in the browser from each poll | Saved in `localStorage` per aircraft, so a reload keeps the breadcrumb. |
 | Basemap | Esri World Dark Gray canvas, with labels and state lines drawn above the radar | |
 
@@ -79,6 +82,51 @@ gets 400 credits a day; a 2-day departures query costs 30. With
 `OPENSKY_CLIENT_ID` / `OPENSKY_CLIENT_SECRET` set, `serve.py` uses an OAuth
 token for a bigger allowance.
 
+### When the flight isn't airborne
+
+If no feed has the aircraft (on the ground, not yet departed, or beyond the
+receivers, e.g. mid-Pacific), the page still shows a route outlook:
+`/api/predict` without `lat`/`lon` returns the whole of the flight's most
+recent past track (or the origin-to-destination great circle if there's no
+history), scored against current PIREPs and advisories and timed as if it
+departed now at 480 kt. "Next hour" becomes "First hour" (after take-off).
+The map zooms to the route once. As soon as a feed sees the aircraft again,
+the live prediction replaces it.
+
+### When there's no live position
+
+Over the North Pacific there are no ADS-B ground receivers, so a long-haul
+flight can vanish from every feed for hours while it's still flying. The page
+remembers the last live fix (in `localStorage`; older versions' saved trails
+work too). If it was airborne within the last 20 hours, the page:
+
+- leaves a grey plane at the last fix,
+- predicts the path from that fix and moves a **yellow dashed plane** along it
+  at the last ground speed, with a dashed uncertainty ring (8% of the distance
+  dead-reckoned, at least 15 nm),
+- labels it "Estimated" in the bottom bar and explains it in the panel, and
+- runs the turbulence outlook from the estimated position.
+
+The live position replaces it as soon as a feed sees the aircraft again.
+With no recent fix, the page shows the planned route instead (below).
+
+### Layout
+
+The bottom bar always shows the callsign, route progress (origin to
+destination, nm and time to go), status (En route / Climbing / Descending / On
+ground / Estimated / Not visible), altitude, ground speed, heading, the
+next-hour turbulence level, clouds at cruise level and the age of the last
+position. The side panel folds away with its ✕ button or the **P** key, and
+the page remembers that choice.
+
+### Reading the path
+
+Hover anywhere within about 60 pixels of the dashed path: the nearest stretch is
+redrawn thick ("magnified"), a dot snaps to the closest point and a card shows
+that stretch's ETA, turbulence score and level, any advisory it crosses, nearby
+pilot reports and forecast cloud cover at cruise level. You don't need to land
+the cursor on the line itself.
+
 ## Running it
 
 No build step. The map and live position need only Python 3; the predicted
@@ -105,8 +153,9 @@ as GitHub Pages), but the aircraft won't show there without the proxy.
 - No-advisory/no-PIREP means "nothing reported", not "smooth". Over oceans there
   are few PIREPs and only international SIGMETs.
 
-- Radar coverage is the continental US. Over the Pacific or Asia the aircraft
-  still shows, but there's no radar under it.
+- Radar covers the US and Canada. Over the Pacific or Asia the aircraft still
+  shows, but there's no radar under it; the cloud layer still works there
+  because it's a global model.
 - Reflectivity is precipitation, not turbulence. Clear-air turbulence won't
   show on radar, and an aircraft at cruise is often above the echo tops.
 - A flight only shows while it's airborne and in range of a volunteer ADS-B

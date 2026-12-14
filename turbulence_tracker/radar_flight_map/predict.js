@@ -48,6 +48,7 @@ function unwrap(points, refLon) {
 
 function resetPrediction() {
   prediction = null;
+  if (typeof clearEstimate === "function") clearEstimate();
   predictLayer.clearLayers();
   $predict.hidden = true;
 }
@@ -58,8 +59,82 @@ function fmtEta(min) {
   return `${Math.floor(min / 60)} h ${String(Math.round(min % 60)).padStart(2, "0")} min`;
 }
 
+// ---- Hover "magnifier" for the predicted path -------------------------------
+// Instead of needing the cursor exactly on a 3 px line, the nearest path
+// segment within HOVER_PX screen pixels is picked on every mouse move. That
+// stretch of path is redrawn thick, with a dot at the closest point and a card
+// showing its ETA, turbulence score, advisories and clouds.
+const HOVER_PX = 60;          // how far from the line the cursor may be
+const MAGNIFY_SEGS = 2;       // neighbours on each side drawn thick too
+let hoverSegs = [];           // [{a, b, s}] in drawing order
+const hoverLayer = L.layerGroup().addTo(map);
+const hoverCard = L.tooltip({ direction: "top", offset: [0, -14], className: "seg-card", opacity: 1 });
+let hoverIdx = -1;
+
+function scoreWord(x) {
+  return x >= 5 ? "severe" : x >= 3.5 ? "moderate-severe" : x >= 2 ? "moderate" : x >= 1 ? "light" : "smooth";
+}
+
+function segmentCard(s) {
+  const rows = [
+    `<b>${scoreWord(s.score)}</b> <span class="muted">score ${s.score.toFixed(1)} / 7</span>`,
+    `ETA ${s.eta_min != null ? "+" + fmtEta(s.eta_min) : "unknown"}`,
+    s.advisories ? `Advisory: ${s.advisories}` : null,
+    s.pirep_score > 0 ? `Pilot reports nearby: ${s.pirep_score.toFixed(1)}` : null,
+    s.cloud_pct != null ? `Cloud at cruise: ${Math.round(s.cloud_pct)}%` : null,
+  ];
+  return rows.filter(Boolean).join("<br>");
+}
+
+function clearHover() {
+  hoverLayer.clearLayers();
+  map.closeTooltip(hoverCard);
+  hoverIdx = -1;
+}
+
+function nearestSegment(pt) {
+  let best = null;
+  for (let i = 0; i < hoverSegs.length; i++) {
+    const { a, b } = hoverSegs[i];
+    const pa = map.latLngToContainerPoint(a), pb = map.latLngToContainerPoint(b);
+    const d = L.LineUtil.pointToSegmentDistance(pt, pa, pb);
+    if (d <= HOVER_PX && (!best || d < best.d)) best = { i, d, pa, pb };
+  }
+  return best;
+}
+
+map.on("mousemove", (e) => {
+  if (!hoverSegs.length || !map.hasLayer(predictLayer)) return;
+  const hit = nearestSegment(e.containerPoint);
+  if (!hit) { if (hoverIdx !== -1) clearHover(); return; }
+  const snapPt = L.LineUtil.closestPointOnSegment(e.containerPoint, hit.pa, hit.pb);
+  const snap = map.containerPointToLatLng(snapPt);
+  const seg = hoverSegs[hit.i];
+  if (hit.i !== hoverIdx) {
+    hoverIdx = hit.i;
+    hoverLayer.clearLayers();
+    const lo = Math.max(0, hit.i - MAGNIFY_SEGS), hi = Math.min(hoverSegs.length - 1, hit.i + MAGNIFY_SEGS);
+    for (let k = lo; k <= hi; k++) {
+      const g = hoverSegs[k];
+      L.polyline([g.a, g.b], {
+        color: scoreColour(g.s.score), weight: k === hit.i ? 12 : 8, opacity: k === hit.i ? 1 : 0.8,
+        lineCap: "round", interactive: false,
+      }).addTo(hoverLayer);
+    }
+    hoverCard.setContent(segmentCard(seg.s));
+  }
+  hoverLayer.eachLayer((l) => { if (l instanceof L.CircleMarker) hoverLayer.removeLayer(l); });
+  L.circleMarker(snap, { radius: 6, color: "#fff", weight: 2, fillColor: scoreColour(seg.s.score),
+                         fillOpacity: 1, interactive: false }).addTo(hoverLayer);
+  hoverCard.setLatLng(snap);
+  if (!map.hasLayer(hoverCard)) hoverCard.addTo(map);
+});
+map.on("mouseout zoomstart movestart", clearHover);
+
 function drawPrediction(data, refLon) {
   predictLayer.clearLayers();
+  hoverSegs = [];
+  clearHover();
   if (!$showPredict.checked) return;
 
   if (data.flown?.length > 1) {
@@ -81,13 +156,11 @@ function drawPrediction(data, refLon) {
     const [a, b] = unwrap([s.start, s.end], prev);
     prev = b[1];
     const soon = s.eta_min != null && s.eta_min <= horizon;
-    const tip = [`ETA ${fmtEta(s.eta_min)}`, `score ${s.score.toFixed(1)} / 7`,
-                 s.advisories ? `in ${s.advisories}` : null,
-                 s.pirep_score > 0 ? `PIREPs ${s.pirep_score.toFixed(1)}` : null].filter(Boolean).join(" · ");
     L.polyline([a, b], {
       color: scoreColour(s.score), weight: soon ? 4.5 : 3, opacity: soon ? 0.95 : 0.75,
-      dashArray: "10 8", lineCap: "butt",
-    }).bindTooltip(tip, { sticky: true }).addTo(predictLayer);
+      dashArray: "10 8", lineCap: "butt", interactive: false,
+    }).addTo(predictLayer);
+    hoverSegs.push({ a: L.latLng(a), b: L.latLng(b), s });
     if (!horizonMark && s.eta_min != null && s.eta_min >= horizon) horizonMark = a;
   }
   if (horizonMark) {
@@ -104,21 +177,41 @@ function drawPrediction(data, refLon) {
   }
 }
 
+function callsign(data) {
+  return data.callsign || query;
+}
+
 function renderOutlook(data) {
   $predict.hidden = false;
+  window.flightHud?.outlook(data);
   const m = data.method || {};
   const route = data.route?.origin && data.route?.destination
     ? `${data.route.origin.iata || data.route.origin.icao} → ${data.route.destination.iata || data.route.destination.icao}. ` : "";
-  setP("method", m.kind === "history"
-    ? `${route}Follows this flight's ${m.date} track (${m.icao24.toUpperCase()}), which passed ${m.miss_nm} nm from here. ${m.flights_found} past flights found.`
-    : `${route}No usable past track, so this is the great circle to the destination.`
-      + (data.notes?.find((n) => n.includes("OPENSKY_CLIENT_ID"))
-        ? " Past-flight history needs a free OpenSky API client (see README)." : ""));
+  const hint = data.notes?.find((n) => n.includes("OPENSKY_CLIENT_ID"))
+    ? " Past-flight history needs a free OpenSky API client (see README)."
+    : data.notes?.find((n) => n.includes("rate limit"))
+      ? " OpenSky is rate-limiting requests, so past flights weren't checked this time." : "";
+  if (m.estimated) {
+    const e = m.estimated;
+    setP("method", `No live position: ${callsign(data)} was last seen ${fmtEta((Date.now() - e.lastSeen) / 60000)} ago`
+      + ` (${e.source}), most likely because it's beyond the last ground receiver, e.g. over the ocean. The yellow`
+      + ` dashed plane is an estimate: ${Math.round(e.movedNm).toLocaleString()} nm along the predicted path at its`
+      + ` last ground speed (${Math.round(e.gsKt)} kt). ${route}The outlook below starts from that estimate.${hint}`);
+  } else if (m.planned) {
+    setP("method", `Not airborne or not in receiver range, so this is the whole route${m.kind === "history"
+      ? `, following this flight's most recent track (${m.date}, ${m.icao24.toUpperCase()})`
+      : " as a great circle"}. ${route}Turbulence is checked for today's conditions, timed as if it left now.${hint}`);
+  } else {
+    setP("method", m.kind === "history"
+      ? `${route}Follows this flight's ${m.date} track (${m.icao24.toUpperCase()}), which passed ${m.miss_nm} nm from here. ${m.flights_found} past flights found.`
+      : `${route}No usable past track, so this is the great circle to the destination.${hint}`);
+  }
+  setP("next-label", m.planned ? "First hour" : "Next hour");
 
   const n = data.summary.next, r = data.summary.rest;
   setBadge("next-level", n.level);
   setP("next-detail", n.segments
-    ? `${Math.round(n.nm)} nm ahead, worst ${n.max.toFixed(1)}/7` + (n.worst && n.max > 0 ? ` in ${fmtEta(n.worst.eta_min)}` : "")
+    ? `${Math.round(n.nm)} nm ${m.planned ? "after take-off" : "ahead"}, worst ${n.max.toFixed(1)}/7` + (n.worst && n.max > 0 ? ` in ${fmtEta(n.worst.eta_min)}` : "")
       + (n.worst?.advisories ? ` (${n.worst.advisories})` : "")
     : "no ground speed, can't time the path");
   setBadge("rest-level", r.level);
@@ -146,16 +239,31 @@ async function radarAhead(data) {
     }
   }));
   const ok = vals.filter((x) => x.v !== undefined);
-  if (!ok.length) return setP("radar-ahead", "unavailable (outside CONUS)");
+  if (!ok.length || ok.every((x) => x.v == null)) {
+    // Outside NWS coverage: try Canadian radar along the same points.
+    const ca = await Promise.all(picks.map(async (s) => {
+      try { return { s, c: await canadaRadarAt(s.start[0], s.start[1]) }; } catch { return { s, c: undefined }; }
+    }));
+    const hits = ca.filter((x) => x.c);
+    if (hits.length) {
+      const w = hits.reduce((a, b) => (b.c.value > a.c.value ? b : a));
+      return setP("radar-ahead", `${w.c.kind} ${w.c.value} ${w.c.unit} in ${fmtEta(w.s.eta_min)} (Canada radar)`);
+    }
+    if (ca.some((x) => x.c === null) || ok.length) return setP("radar-ahead", "no echoes on the next hour of path");
+    return setP("radar-ahead", "no radar coverage on the next hour of path");
+  }
   const best = ok.reduce((a, b) => ((b.v ?? -99) > (a.v ?? -99) ? b : a));
   setP("radar-ahead", best.v == null ? "no echoes on the next hour of path"
     : `max ${describeDbz(best.v)} in ${fmtEta(best.s.eta_min)}`);
 }
 
 async function onFlightUpdate(flight, pos) {
-  const stale = !prediction || prediction.callsign !== query || Date.now() - prediction.at > PREDICT_REFRESH_MS;
+  if (flight.onGround) return onFlightMissing((flight.callsign || query).trim(), null);
+  clearEstimate();
+  const stale = !prediction || prediction.callsign !== query || prediction.data?.method?.planned || prediction.estimated
+    || Date.now() - prediction.at > PREDICT_REFRESH_MS;
   if (prediction && !stale) return;
-  if (predicting || flight.onGround) return;
+  if (predicting) return;
   predicting = true;
   try {
     const params = new URLSearchParams({
@@ -180,6 +288,211 @@ async function onFlightUpdate(flight, pos) {
     $predict.hidden = false;
     setP("method", `Predicted path unavailable: ${e.message || e}`);
     prediction = { at: Date.now() - PREDICT_REFRESH_MS + 60000, callsign: query, data: null }; // retry in 1 min
+  } finally {
+    predicting = false;
+  }
+}
+
+async function fetchPredict(fields) {
+  const params = new URLSearchParams(fields);
+  for (const k of ["origin", "dest"]) {
+    const v = pageParams.get(k);
+    if (v) params.set(k, v);
+  }
+  const res = await fetch(`/api/predict?${params}`, { cache: "no-store" });
+  const data = await res.json().catch(() => ({ ok: false, error: `server answered ${res.status}` }));
+  if (!data.ok) throw new Error([data.error, ...(data.notes || [])].filter(Boolean).join("; "));
+  return data;
+}
+
+// ---------- no live position ----------
+//
+// Two fallbacks, best first:
+// 1. Estimated position: we saw the aircraft airborne within the last
+//    ESTIMATE_MAX_MS (e.g. before it flew beyond the last ground receiver over
+//    the ocean). Predict its path from that last fix, then move it along that
+//    path at its last ground speed for the time since. Marked "estimated" on
+//    the map, the panel and the bottom bar, with an uncertainty ring.
+// 2. Planned route: no recent fix. Show the whole route, timed as if it left now.
+
+const ESTIMATE_MAX_MS = 20 * 3600 * 1000;
+const estLayer = L.layerGroup().addTo(map);
+let estBase = null;      // { key, path, route } predicted from the last fix
+let estFitFor = null;
+let plannedFitFor = null;
+
+function nmBetween(lat1, lon1, lat2, lon2) {
+  const r = Math.PI / 180, a = Math.sin((lat2 - lat1) * r / 2) ** 2
+    + Math.cos(lat1 * r) * Math.cos(lat2 * r) * Math.sin((lon2 - lon1) * r / 2) ** 2;
+  return 2 * 3440.065 * Math.asin(Math.min(1, Math.sqrt(a)));
+}
+
+function bearingDeg(lat1, lon1, lat2, lon2) {
+  const r = Math.PI / 180, y = Math.sin((lon2 - lon1) * r) * Math.cos(lat2 * r);
+  const x = Math.cos(lat1 * r) * Math.sin(lat2 * r) - Math.sin(lat1 * r) * Math.cos(lat2 * r) * Math.cos((lon2 - lon1) * r);
+  return (Math.atan2(y, x) / r + 360) % 360;
+}
+
+// Point `dist` nm along a [[lat, lon], ...] path (longitudes unwrapped first).
+function walkPath(path, dist) {
+  const p = unwrap(path, path[0][1]);
+  let left = dist;
+  for (let i = 1; i < p.length; i++) {
+    const [a, b] = [p[i - 1], p[i]];
+    const d = nmBetween(a[0], a[1], b[0], b[1]);
+    if (d >= left && d > 0) {
+      const f = left / d;
+      return { lat: a[0] + f * (b[0] - a[0]), lon: a[1] + f * (b[1] - a[1]),
+               trackDeg: bearingDeg(a[0], a[1], b[0], b[1]), arrived: false };
+    }
+    left -= d;
+  }
+  const n = p.length;
+  return { lat: p[n - 1][0], lon: p[n - 1][1], arrived: true,
+           trackDeg: n > 1 ? bearingDeg(p[n - 2][0], p[n - 2][1], p[n - 1][0], p[n - 1][1]) : 0 };
+}
+
+function estimateIcon(trackDeg) {
+  const svg = `
+    <svg width="38" height="38" viewBox="0 0 24 24" style="transform: rotate(${trackDeg ?? 0}deg)">
+      <path fill="rgba(255,213,79,.25)" stroke="#ffd54f" stroke-width="1" stroke-dasharray="1.6 1.2"
+        d="M12 2c.8 0 1.3.9 1.3 2v5.2l7.7 4.6v2l-7.7-2.4v4.6l2.2 1.7V21L12 20l-3.5 1v-1.3l2.2-1.7v-4.6L3 15.8v-2l7.7-4.6V4c0-1.1.5-2 1.3-2z"/>
+    </svg>`;
+  return L.divIcon({ className: "plane-icon est", html: svg, iconSize: [38, 38], iconAnchor: [19, 19] });
+}
+
+function clearEstimate() {
+  estLayer.clearLayers();
+  estBase = null;
+}
+
+async function onFlightMissing(callsign, seen) {
+  const canEstimate = seen && !seen.onGround && (seen.gsKt ?? 0) > 150
+    && Date.now() - seen.seenAt < ESTIMATE_MAX_MS;
+  if (canEstimate) {
+    try {
+      return await estimateFlight(callsign, seen);
+    } catch (e) {
+      console.warn("position estimate failed:", e);
+      clearEstimate();
+    }
+  } else {
+    clearEstimate();
+  }
+  return plannedOutlook(callsign);
+}
+
+// The page's own last fix is only as recent as the last time this page was
+// open. OpenSky's track for the aircraft can know a later point (e.g. its last
+// receiver contact before the ocean), so ask once per aircraft every 10 min.
+const refined = {};   // hex -> { at, fix }
+function plausibleSpeed(kt) {
+  return kt != null && kt >= 200 && kt <= 700 ? kt : null;  // two noisy points can give silly speeds
+}
+
+async function refineFix(seen) {
+  if (!seen.hex) return seen;
+  const r = refined[seen.hex];
+  if (r && Date.now() - r.at < 10 * 60 * 1000) return r.fix && r.fix.seenAt > seen.seenAt ? r.fix : seen;
+  refined[seen.hex] = { at: Date.now(), fix: null };
+  try {
+    const res = await fetch(`/proxy/opensky/api/tracks/all?icao24=${seen.hex}&time=0`, { cache: "no-store" });
+    if (!res.ok) return seen;
+    const t = await res.json();
+    const pts = (t.path || []).filter((p) => p[1] != null && p[2] != null);
+    if (pts.length < 2) return seen;
+    const b = pts[pts.length - 1];
+    const a = pts.findLast((p) => b[0] - p[0] >= 120) || pts[pts.length - 2];
+    const hours = (b[0] - a[0]) / 3600;
+    const fix = { ...seen, lat: b[1], lon: b[2], altFt: b[3] != null ? b[3] * 3.28084 : seen.altFt,
+                  gsKt: plausibleSpeed(hours > 0 ? nmBetween(a[1], a[2], b[1], b[2]) / hours : null) ?? seen.gsKt,
+                  trackDeg: b[4] ?? seen.trackDeg, onGround: !!b[5], seenAt: b[0] * 1000,
+                  source: "OpenSky track" };
+    refined[seen.hex].fix = fix;
+    return fix.seenAt > seen.seenAt ? fix : seen;
+  } catch {
+    return seen;
+  }
+}
+
+async function estimateFlight(callsign, seen) {
+  seen = await refineFix(seen);
+  if (seen.onGround) throw new Error("last OpenSky point is on the ground");
+  const key = `${callsign}:${seen.seenAt}`;
+  if (!estBase || estBase.key !== key) {
+    if (predicting) return;
+    predicting = true;
+    try {
+      const base = await fetchPredict({ callsign, lat: seen.lat.toFixed(4), lon: seen.lon.toFixed(4),
+                                        alt: Math.round(seen.altFt ?? 35000), gs: Math.round(seen.gsKt) });
+      estBase = { key, path: base.path, route: base.route, method: base.method };
+    } finally {
+      predicting = false;
+    }
+  }
+  const elapsedMin = (Date.now() - seen.seenAt) / 60000;
+  const movedNm = seen.gsKt * elapsedMin / 60;
+  const est = walkPath(estBase.path, movedNm);
+  const info = { ...seen, lat: est.lat, lon: est.lon, trackDeg: est.trackDeg, arrived: est.arrived,
+                 movedNm, elapsedMin, lastFix: seen, route: estBase.route };
+
+  // Marker + uncertainty ring (grows ~8% of the distance dead-reckoned, min 15 nm).
+  estLayer.clearLayers();
+  const radiusNm = Math.max(15, 0.08 * movedNm);
+  const pos = unwrap([[est.lat, est.lon]], map.getCenter().lng)[0];
+  L.circle(pos, { radius: radiusNm * 1852, color: "#ffd54f", weight: 1, opacity: 0.6, dashArray: "4 6",
+                  fillColor: "#ffd54f", fillOpacity: 0.06, interactive: false }).addTo(estLayer);
+  L.marker(pos, { icon: estimateIcon(est.trackDeg), zIndexOffset: 900 })
+    .bindTooltip(est.arrived
+      ? `Estimated: probably landed at ${estBase.route?.destination?.iata || "the destination"}`
+      : `Estimated position (no live data)<br>${Math.round(movedNm).toLocaleString()} nm along the predicted path since the last fix, `
+        + `${fmtEta(elapsedMin)} ago, at ${Math.round(seen.gsKt)} kt<br>±${Math.round(radiusNm)} nm`,
+      { direction: "top", offset: [0, -16] })
+    .addTo(estLayer);
+  window.flightHud?.estimated(info);
+  if (typeof onLayersFlightUpdate === "function") onLayersFlightUpdate(info);  // clouds/turbulence at the estimate
+  if (estFitFor !== key) {
+    estFitFor = key;
+    map.setView(pos, Math.min(map.getZoom(), 5));
+  }
+
+  // Outlook from the estimated position, refreshed every PREDICT_REFRESH_MS.
+  const fresh = prediction?.estimated && prediction.callsign === callsign && Date.now() - prediction.at < PREDICT_REFRESH_MS;
+  if (fresh || predicting || est.arrived) return;
+  predicting = true;
+  try {
+    const data = await fetchPredict({ callsign, lat: est.lat.toFixed(4), lon: est.lon.toFixed(4),
+                                      alt: Math.round(seen.altFt ?? 35000), gs: Math.round(seen.gsKt) });
+    data.method = { ...data.method, estimated: { lastSeen: seen.seenAt, movedNm, gsKt: seen.gsKt, source: seen.source } };
+    prediction = { at: Date.now(), callsign, data, refLon: pos[1], estimated: true };
+    drawPrediction(data, pos[1]);
+    renderOutlook(data);
+    radarAhead(data);
+  } finally {
+    predicting = false;
+  }
+}
+
+async function plannedOutlook(callsign) {
+  const fresh = prediction && !prediction.estimated && prediction.callsign === callsign
+    && Date.now() - prediction.at < PREDICT_REFRESH_MS;
+  if (fresh || predicting) return;
+  predicting = true;
+  try {
+    const data = await fetchPredict({ callsign, alt: 35000 });
+    const refLon = data.path?.[0]?.[1] ?? map.getCenter().lng;
+    prediction = { at: Date.now(), callsign, data, refLon };
+    drawPrediction(data, refLon);
+    renderOutlook(data);
+    radarAhead(data);
+    if (plannedFitFor !== callsign && data.path?.length > 1) {
+      plannedFitFor = callsign;
+      map.fitBounds(L.latLngBounds(unwrap(data.path, refLon)), { padding: [30, 30], maxZoom: 6 });
+    }
+  } catch (e) {
+    $predict.hidden = false;
+    setP("method", `Route outlook unavailable: ${e.message || e}`);
+    prediction = { at: Date.now() - PREDICT_REFRESH_MS + 60000, callsign, data: null };
   } finally {
     predicting = false;
   }

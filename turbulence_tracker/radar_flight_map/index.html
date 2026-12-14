@@ -10,69 +10,130 @@
 <body>
   <div id="map"></div>
 
+  <button id="panel-open" class="panel-btn" type="button" title="Show details (P)" hidden>☰ Details</button>
+
   <aside id="panel">
-    <form id="search">
-      <input id="callsign" name="callsign" placeholder="Callsign or ICAO hex (e.g. KAL036)" autocomplete="off" spellcheck="false" />
-      <button type="submit">Track</button>
-    </form>
+    <header class="p-head">
+      <form id="search">
+        <input id="callsign" name="callsign" placeholder="Callsign or hex, e.g. KAL036" autocomplete="off" spellcheck="false" />
+        <button type="submit">Track</button>
+      </form>
+      <button id="panel-fold" class="icon-btn" type="button" title="Hide panel (P)" aria-label="Hide panel">✕</button>
+    </header>
 
-    <div id="status" class="muted">Enter a callsign to start.</div>
+    <div id="status" class="p-status">Enter a callsign to start.</div>
 
-    <dl id="flight" hidden>
-      <dt>Callsign</dt><dd data-f="callsign">-</dd>
-      <dt>Aircraft</dt><dd data-f="aircraft">-</dd>
-      <dt>Position</dt><dd data-f="position">-</dd>
-      <dt>Altitude</dt><dd data-f="altitude">-</dd>
-      <dt>Ground speed</dt><dd data-f="speed">-</dd>
-      <dt>Vertical rate</dt><dd data-f="vrate">-</dd>
-      <dt>Heading</dt><dd data-f="track">-</dd>
-      <dt>Radar under aircraft</dt><dd data-f="dbz">-</dd>
-      <dt>Data source</dt><dd data-f="source">-</dd>
-      <dt>Last update</dt><dd data-f="updated">-</dd>
-    </dl>
+    <section id="predict" class="p-card" hidden>
+      <div class="p-title">Turbulence outlook <span class="muted" data-p="age"></span></div>
+      <div class="tiles">
+        <div class="tile">
+          <div class="lab" data-p="next-label">Next hour</div>
+          <span class="badge" data-p="next-level">-</span>
+          <div class="detail" data-p="next-detail">-</div>
+        </div>
+        <div class="tile">
+          <div class="lab">Rest of route</div>
+          <span class="badge" data-p="rest-level">-</span>
+          <div class="detail" data-p="rest-detail">-</div>
+        </div>
+      </div>
+      <div class="kv"><span class="lab">Radar ahead</span><span data-p="radar-ahead">-</span></div>
+      <div class="note" data-p="advisories"></div>
+      <details class="p-sub" data-key="method">
+        <summary>How the path was predicted</summary>
+        <div class="note" data-p="method">-</div>
+        <div class="note muted">Hover near the dashed path to magnify a stretch and see its ETA, score and clouds.</div>
+      </details>
+    </section>
 
-    <section id="predict" hidden>
-      <h3>Predicted path <span class="muted" data-p="age"></span></h3>
-      <div class="muted small" data-p="method">-</div>
-      <dl>
-        <dt>Next hour</dt><dd><span class="badge" data-p="next-level">-</span></dd>
-        <dt></dt><dd class="small" data-p="next-detail">-</dd>
-        <dt>Radar ahead</dt><dd class="small" data-p="radar-ahead">-</dd>
-        <dt>Rest of route</dt><dd><span class="badge" data-p="rest-level">-</span></dd>
-        <dt></dt><dd class="small" data-p="rest-detail">-</dd>
+    <details class="p-sec" data-key="aircraft">
+      <summary>Aircraft details</summary>
+      <dl id="flight" hidden>
+        <dt>Callsign</dt><dd data-f="callsign">-</dd>
+        <dt>Aircraft</dt><dd data-f="aircraft">-</dd>
+        <dt>Position</dt><dd data-f="position">-</dd>
+        <dt>Altitude</dt><dd data-f="altitude">-</dd>
+        <dt>Ground speed</dt><dd data-f="speed">-</dd>
+        <dt>Vertical rate</dt><dd data-f="vrate">-</dd>
+        <dt>Heading</dt><dd data-f="track">-</dd>
+        <dt>Radar under aircraft</dt><dd data-f="dbz">-</dd>
+        <dt data-f="clouds-label">Clouds at cruise</dt><dd data-f="clouds">-</dd>
+        <dt>Data source</dt><dd data-f="source">-</dd>
+        <dt>Last update</dt><dd data-f="updated">-</dd>
       </dl>
-      <div class="small" data-p="advisories"></div>
-      <div class="pathkey small">
+      <div class="note muted empty-note">No live position yet.</div>
+    </details>
+
+    <details class="p-sec" data-key="layers" open>
+      <summary>Map layers</summary>
+      <label class="switch"><input type="checkbox" id="follow" checked /><span>Follow aircraft</span></label>
+      <label class="switch"><input type="checkbox" id="show-predict" checked /><span>Predicted path</span></label>
+      <label class="switch"><input type="checkbox" id="show-turb" checked /><span>Turbulence near cruise level <em id="turb-count"></em></span></label>
+      <label class="switch"><input type="checkbox" id="show-clouds" checked /><span>Clouds at cruise level</span></label>
+      <label class="switch"><input type="checkbox" id="animate" /><span>Animate radar <em id="frame-time">latest</em></span></label>
+      <label class="slider"><span>Radar opacity</span><input type="range" id="opacity" min="0" max="1" step="0.05" value="0.6" /></label>
+    </details>
+
+    <details class="p-sec" data-key="legend">
+      <summary>Legend</summary>
+      <div id="legend">
+        <div class="lab">Radar reflectivity (dBZ)</div>
+        <div class="bar"></div>
+        <div class="ticks"><span>-25</span><span>0</span><span>25</span><span>50</span><span>75</span></div>
+      </div>
+      <div class="lab">Turbulence on path</div>
+      <div class="pathkey">
         <span><i class="dash" style="border-color:#8bd17c"></i>smooth</span>
         <span><i class="dash" style="border-color:#ffee58"></i>light</span>
         <span><i class="dash" style="border-color:#ffa726"></i>moderate</span>
         <span><i class="dash" style="border-color:#ef5350"></i>mod-sev</span>
         <span><i class="dash" style="border-color:#e040fb"></i>severe</span>
-        <span><i class="dash" style="border-color:#9aa5b5;opacity:.6"></i>past flights</span>
       </div>
-    </section>
+      <div class="lab">Map symbols</div>
+      <div class="pathkey">
+        <span><i class="dash" style="border-color:#9aa5b5;opacity:.6"></i>past flights</span>
+        <span><svg width="12" height="11" viewBox="0 0 18 16"><path d="M9 1 L17 15 L1 15 Z" fill="#ffa726" stroke="#111"/></svg>pilot report</span>
+        <span><i class="box"></i>advisory area</span>
+        <span><i class="box cloud"></i>cloud at cruise</span>
+        <span><i class="box est"></i>estimated position</span>
+      </div>
+    </details>
 
-    <label class="toggle"><input type="checkbox" id="follow" checked /> Keep aircraft centred</label>
-    <label class="toggle"><input type="checkbox" id="show-predict" checked /> Show predicted path</label>
-    <label class="toggle"><input type="checkbox" id="animate" /> Animate radar loop <span id="frame-time" class="muted">latest</span></label>
-    <label class="toggle">Radar opacity <input type="range" id="opacity" min="0" max="1" step="0.05" value="0.6" /></label>
-
-    <div id="legend">
-      <div class="muted">Base reflectivity (dBZ)</div>
-      <div class="bar"></div>
-      <div class="ticks"><span>-25</span><span>0</span><span>25</span><span>50</span><span>75</span></div>
-    </div>
-
-    <p class="muted small">
-      Radar: NWS/NCEP MRMS base reflectivity (CONUS only).
-      Flights: community ADS-B feeds (adsb.lol, OpenSky), via serve.py.
-      Not for navigation.
-    </p>
+    <details class="p-sec" data-key="sources">
+      <summary>Data sources</summary>
+      <p class="note muted">
+        Radar: NWS/NCEP MRMS base reflectivity (US) and ECCC GeoMet precipitation radar (Canada).
+        Turbulence: aviationweather.gov PIREPs, G-AIRMETs and SIGMETs. Clouds: Open-Meteo model cloud cover at flight level.
+        Flights: community ADS-B feeds (adsb.lol, <a href="https://adsb.fi" target="_blank" rel="noopener">adsb.fi</a>, OpenSky), via serve.py.
+        Not for navigation.
+      </p>
+    </details>
   </aside>
+
+  <footer id="hud" aria-label="Flight status">
+    <div class="cell id">
+      <div class="big mono" data-h="callsign">–</div>
+      <div class="sub" data-h="aircraft"></div>
+    </div>
+    <div class="cell route">
+      <div class="ends"><span class="mono" data-h="from">–</span><span class="mono" data-h="to">–</span></div>
+      <div class="track"><div class="done" data-h="progress"></div><div class="dot" data-h="plane" hidden>✈</div></div>
+      <div class="sub" data-h="route-note"></div>
+    </div>
+    <div class="cell"><div class="lab">Status</div><span class="pill wait" data-h="status">Searching</span></div>
+    <div class="cell"><div class="lab">Altitude <span data-h="alt-fl"></span></div><div class="big mono"><span data-h="alt">–</span><small> ft</small></div><div class="sub" data-h="vrate">–</div></div>
+    <div class="cell"><div class="lab">Ground speed</div><div class="big mono"><span data-h="speed">–</span><small> kt</small></div></div>
+    <div class="cell"><div class="lab">Heading</div><div class="big mono"><span class="arrow" data-h="heading-arrow">↑</span> <span data-h="heading">–</span></div></div>
+    <div class="cell"><div class="lab" data-h="turb-label">Turbulence, next hour</div><span class="badge" data-h="turb">–</span></div>
+    <div class="cell wide-only"><div class="lab" data-h="clouds-label">Clouds at cruise</div><div class="sub strong" data-h="clouds">–</div><div class="sub" data-h="radar">–</div></div>
+    <div class="cell wide-only"><div class="lab">Last position</div><div class="sub strong" data-h="updated">–</div></div>
+  </footer>
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
   <script src="providers.js"></script>
   <script src="app.js"></script>
   <script src="predict.js"></script>
+  <script src="layers.js"></script>
+  <script src="hud.js"></script>
 </body>
 </html>

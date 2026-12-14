@@ -18,6 +18,11 @@ How the prediction works
 5. If no history is available, fall back to the great circle from the
    current position to the destination.
 
+When the aircraft isn't visible (on the ground, or beyond ADS-B receivers),
+call predict() with lat=lon=None for a "planned" outlook: the whole of the
+most recent past track (or the origin-destination great circle), timed as if
+it departed now at a typical cruise speed.
+
 The predicted path is then scored with risk.score_path, using live PIREPs and
 turbulence advisories (SIGMET, international SIGMET, AIRMET, G-AIRMET) from
 aviationweather.gov, with each advisory checked at the segment's ETA.
@@ -156,8 +161,10 @@ def lookup_route(callsign: str, lat: float, lon: float, get_json: GetJson = http
 
     Returns {"origin": {icao, iata, name, lat, lon}, "destination": {...}, "source"} or None.
     """
-    for name, fn in (("hexdb.io", lambda: lookup_route_hexdb(callsign, get_json)),
-                     ("adsb.lol", lambda: lookup_route_adsblol(callsign, lat, lon, get_json))):
+    sources = [("hexdb.io", lambda: lookup_route_hexdb(callsign, get_json))]
+    if lat is not None and lon is not None:  # adsb.lol's lookup needs a position
+        sources.append(("adsb.lol", lambda: lookup_route_adsblol(callsign, lat, lon, get_json)))
+    for name, fn in sources:
         try:
             r = fn()
             if r:
@@ -307,7 +314,10 @@ def fetch_weather(lats, lons, cruise_ft, get_json: GetJson = http_get_json):
     return pireps, advisories
 
 
-def predict(callsign: str, lat: float, lon: float, alt_ft: float, gs_kt: float,
+PLANNED_SPEED_KT = 480.0  # typical long-haul cruise ground speed for "if it left now"
+
+
+def predict(callsign: str, lat: Optional[float], lon: Optional[float], alt_ft: float, gs_kt: float,
             now: Optional[pd.Timestamp] = None, origin: Optional[str] = None,
             destination: Optional[str] = None, history_days: int = 6,
             horizon_min: float = 60.0, get_json: GetJson = http_get_json,
@@ -315,8 +325,10 @@ def predict(callsign: str, lat: float, lon: float, alt_ft: float, gs_kt: float,
             icao24: Optional[str] = None) -> dict:
     """Predicted path + turbulence outlook for a flight in progress.
 
-    Returns a JSON-ready dict (see the README for the shape).
+    With lat/lon None (aircraft not visible), returns a planned outlook for
+    the whole route instead. Returns a JSON-ready dict (see the README).
     """
+    planned = lat is None or lon is None
     now = pd.Timestamp.now(tz="UTC") if now is None else pd.Timestamp(now).tz_convert("UTC")
     notes = []
 
@@ -336,7 +348,10 @@ def predict(callsign: str, lat: float, lon: float, alt_ft: float, gs_kt: float,
                                       get_json, use_cache)
         except Exception as e:
             status = getattr(getattr(e, "response", None), "status_code", None)
-            if status in (401, 403):
+            if status == 429:
+                notes.append("OpenSky rate limit reached, so past flights weren't checked this time "
+                             "(cached ones are still used); try again in a few minutes")
+            elif status in (401, 403):
                 notes.append("OpenSky only serves past flights to signed-in API clients; set "
                              "OPENSKY_CLIENT_ID and OPENSKY_CLIENT_SECRET (free account) to "
                              "predict from history")
@@ -350,6 +365,10 @@ def predict(callsign: str, lat: float, lon: float, alt_ft: float, gs_kt: float,
                 notes.append(f"track {f['icao24']} failed: {type(e).__name__}")
     else:
         notes.append("origin airport unknown, so no history lookup")
+
+    if planned:
+        return _planned(callsign, route, history, tracks, alt_ft, now, horizon_min,
+                        get_json, weather, notes)
 
     ref = choose_reference(tracks, lat, lon)
     if ref is not None:
@@ -375,12 +394,58 @@ def predict(callsign: str, lat: float, lon: float, alt_ft: float, gs_kt: float,
         except Exception as e:
             notes.append(f"flown track unavailable: {type(e).__name__}")
 
+    return _score_and_pack(callsign, route, method, plats, plons, flown, tracks, history,
+                           alt_ft, gs_kt, now, horizon_min, get_json, weather, notes)
+
+
+def _planned(callsign, route, history, tracks, alt_ft, now, horizon_min, get_json, weather, notes):
+    """Whole-route outlook when the aircraft isn't visible right now."""
+    usable = [(m, t) for m, t in tracks if len(t) >= 2]
+    if usable:
+        meta, tr = usable[0]  # newest past flight
+        plats, plons = tr["lat"].to_numpy(dtype=float), tr["lon"].to_numpy(dtype=float)
+        method = {"kind": "history", "planned": True, "icao24": meta["icao24"],
+                  "date": pd.Timestamp(meta["first_seen"], unit="s", tz="UTC").strftime("%Y-%m-%d"),
+                  "miss_nm": None, "flights_found": len(history)}
+    elif route and route.get("origin") and route.get("destination"):
+        o, d = route["origin"], route["destination"]
+        plats, plons = great_circle_path(o["lat"], o["lon"], d["lat"], d["lon"])
+        method = {"kind": "great_circle", "planned": True, "flights_found": len(history)}
+        notes.append("no past track available; using the great circle from origin to destination")
+    else:
+        return {"ok": False, "error": "aircraft not visible and no route or history for this flight",
+                "notes": notes, "route": route}
+    notes.append(f"aircraft not visible; timed as if departing now at {PLANNED_SPEED_KT:.0f} kt")
+    return _score_and_pack(callsign, route, method, plats, plons, [], tracks, history,
+                           alt_ft, PLANNED_SPEED_KT, now, horizon_min, get_json, weather, notes)
+
+
+def _score_and_pack(callsign, route, method, plats, plons, flown, tracks, history,
+                    alt_ft, gs_kt, now, horizon_min, get_json, weather, notes):
     if weather is None:
         weather = fetch_weather(plats, plons, alt_ft, get_json)
     pireps, advisories = weather
     seg, summary = score_path(plats, plons, alt_ft, pireps, advisories, now=now,
                               speed_kt=gs_kt, horizon_min=horizon_min,
                               params=ScoringParams())
+
+    # Clouds at cruise level along the path, at each sample's ETA (model data,
+    # so this works over oceans where there's no radar).
+    seg_cloud = [None] * len(seg)
+    try:
+        from .clouds import cloud_cover_at
+        eta = seg["eta_min"].to_numpy()
+        idx = [i for i in range(len(seg)) if i % 4 == 0 and (np.isnan(eta[i]) or eta[i] <= 360)]
+        if idx:
+            times = [now + pd.Timedelta(minutes=0 if np.isnan(eta[i]) else float(eta[i])) for i in idx]
+            cc = cloud_cover_at(seg["mid_lat"].to_numpy()[idx], seg["mid_lon"].to_numpy()[idx],
+                                alt_ft, times=times, now=now, get_json=get_json)
+            vals = cc["cloud_pct"].to_numpy(dtype=float)
+            for k, i in enumerate(idx):
+                for j in range(i, min(i + 4, len(seg))):
+                    seg_cloud[j] = None if np.isnan(vals[k]) else round(float(vals[k]))
+    except Exception as e:
+        notes.append(f"clouds along path unavailable: {type(e).__name__}")
 
     hit = set()
     for labels in seg["advisories"]:
@@ -405,8 +470,9 @@ def predict(callsign: str, lat: float, lon: float, alt_ft: float, gs_kt: float,
                       "score": round(float(r.score), 2),
                       "pirep_score": round(float(r.pirep_score), 2),
                       "advisory_score": round(float(r.advisory_score), 2),
-                      "advisories": r.advisories}
-                     for r in seg.itertuples()],
+                      "advisories": r.advisories,
+                      "cloud_pct": seg_cloud[k]}
+                     for k, r in enumerate(seg.itertuples())],
         "summary": summary,
         "advisories_on_path": sorted(hit),
         "inputs": {"pireps": int(len(pireps)), "advisories": int(len(advisories))},

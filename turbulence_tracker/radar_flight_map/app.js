@@ -120,38 +120,75 @@ function showFrame(i) {
   $frameTime.textContent = t ? new Date(t).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "";
 }
 
-function stepAnimation() {
+// Each (re)start gets a generation number. A loop or a pending rebuild from an
+// older generation stops itself, so overlapping refreshes can't leave two
+// loops fighting or orphaned frames stuck on the map.
+let animGen = 0;
+
+function stepAnimation(gen) {
+  if (gen !== animGen || !frames.length) return;
   showFrame(frameIdx);
   const wait = frameIdx === frames.length - 1 ? ANIM_HOLD_MS : ANIM_FRAME_MS;
   frameIdx = (frameIdx + 1) % frames.length;
-  animTimer = setTimeout(stepAnimation, wait);
+  animTimer = setTimeout(() => stepAnimation(gen), wait);
+}
+
+function removeFrames(list) {
+  list.forEach((f) => map.removeLayer(f.layer));
 }
 
 function stopAnimation() {
+  animGen++;
   clearTimeout(animTimer);
-  frames.forEach((f) => map.removeLayer(f.layer));
+  removeFrames(frames);
   frames = [];
   $frameTime.textContent = "latest";
   liveRadar.setOpacity(radarOpacity);
 }
 
 async function startAnimation() {
-  stopAnimation();
+  const gen = ++animGen;
   let times;
   try {
     times = await loadRadarTimes();
   } catch (e) {
-    $frameTime.textContent = "latest (loop unavailable)";
+    if (gen === animGen && !frames.length) $frameTime.textContent = "latest (loop unavailable)";
     return;
   }
-  if (!$animate.checked || times.length < 2) return;
-  frames = times.map((time) => ({ time, layer: radarLayer(time).addTo(map) }));
+  if (gen !== animGen || !$animate.checked || times.length < 2) return;
+  // Build the new loop next to the old one and swap only once its frames have
+  // loaded, so the radar never blanks out during the 2-minute refresh.
+  const next = times.map((time) => ({ time, layer: radarLayer(time).addTo(map) }));
+  await Promise.race([
+    Promise.all(next.map((f) => new Promise((ok) => f.layer.once("load", ok)))),
+    new Promise((ok) => setTimeout(ok, 15000)),
+  ]);
+  if (gen !== animGen) {
+    removeFrames(next);
+    return;
+  }
+  clearTimeout(animTimer);
+  removeFrames(frames);
+  frames = next;
   liveRadar.setOpacity(0);
   frameIdx = 0;
-  stepAnimation();
+  stepAnimation(gen);
 }
 
+// Environment Canada radar (rain + snow rate) for where the NWS mosaic ends.
+// The plane leaves NWS coverage at the border; without this the map goes blank.
+const CANADA_WMS = "https://geo.weather.gc.ca/geomet";
+const CANADA_LAYERS = ["RADAR_1KM_RRAI", "RADAR_1KM_RSNO"];
+const canadaRadar = L.tileLayer.wms(CANADA_WMS, {
+  layers: CANADA_LAYERS.join(","),
+  format: "image/png",
+  transparent: true,
+  opacity: radarOpacity,
+  attribution: 'Canada radar: <a href="https://eccc-msc.github.io/open-data/">ECCC MSC GeoMet</a>',
+}).addTo(map);
+
 function refreshRadar() {
+  canadaRadar.setParams({ _t: Math.floor(Date.now() / RADAR_REFRESH_MS) });
   // Cache-bust so the browser pulls the newest mosaic frame, then rebuild the loop.
   liveRadar.setParams({ _t: Math.floor(Date.now() / RADAR_REFRESH_MS) });
   if ($animate.checked) startAnimation();
@@ -165,6 +202,7 @@ document.getElementById("opacity").addEventListener("input", (e) => {
   radarOpacity = parseFloat(e.target.value);
   if (frames.length) showFrame((frameIdx + frames.length - 1) % frames.length);
   else liveRadar.setOpacity(radarOpacity);
+  canadaRadar.setOpacity(radarOpacity);
 });
 
 // ---------- aircraft marker + trail ----------
@@ -182,9 +220,9 @@ function altitudeColour(ft) {
   return "#e1bee7";
 }
 
-function planeIcon(trackDeg, altFt) {
+function planeIcon(trackDeg, altFt, ghosted = false) {
   const rot = trackDeg ?? 0;
-  const fill = altitudeColour(altFt);
+  const fill = ghosted ? "#7d8796" : altitudeColour(altFt);
   const svg = `
     <svg width="34" height="34" viewBox="0 0 24 24" style="transform: rotate(${rot}deg)">
       <path fill="${fill}" stroke="#111" stroke-width="0.6"
@@ -226,6 +264,76 @@ function addTrailPoint(f) {
   if (trail.length > TRAIL_MAX_POINTS) trail = trail.slice(-TRAIL_MAX_POINTS);
   trailLine.setLatLngs(trail.map((p) => [p[0], p[1]]));
   saveTrail(f.hex);
+}
+
+// ---------- last known position (for when the flight drops off the feeds) ----------
+
+const LAST_SEEN_MAX_MS = 24 * 3600 * 1000;
+let ghost = null;
+
+function rememberFlight(q, f) {
+  try { localStorage.setItem(`rfm-last-${q}`, JSON.stringify(f)); } catch { /* ignore */ }
+}
+
+function lastKnown(q) {
+  try {
+    const f = JSON.parse(localStorage.getItem(`rfm-last-${q}`));
+    if (f && Date.now() - f.seenAt < LAST_SEEN_MAX_MS) return f;
+  } catch { /* fall through */ }
+  return lastFromTrails();
+}
+
+// Older versions of the page only saved trails (per aircraft hex, no
+// callsign). Use the most recently updated one from the last 20 h, with speed
+// and heading worked out from its last two points.
+function lastFromTrails() {
+  let best = null;
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i);
+    if (!k?.startsWith("rfm-trail-")) continue;
+    try {
+      const t = JSON.parse(localStorage.getItem(k));
+      const p = t?.[t.length - 1];
+      if (p && Date.now() - p[2] < LAST_SEEN_MAX_MS && (!best || p[2] > best.p[2])) best = { hex: k.slice(10), t, p };
+    } catch { /* skip */ }
+  }
+  if (!best || best.t.length < 2) return null;
+  const n = best.t.length;
+  const q = best.t.findLast((x) => best.p[2] - x[2] >= 60000) || best.t[n - 2];
+  const hours = (best.p[2] - q[2]) / 3.6e6;
+  const r = Math.PI / 180;
+  const d = 2 * 3440.065 * Math.asin(Math.sqrt(Math.sin((best.p[0] - q[0]) * r / 2) ** 2
+    + Math.cos(q[0] * r) * Math.cos(best.p[0] * r) * Math.sin((best.p[1] - q[1]) * r / 2) ** 2));
+  const y = Math.sin((best.p[1] - q[1]) * r) * Math.cos(best.p[0] * r);
+  const x = Math.cos(q[0] * r) * Math.sin(best.p[0] * r) - Math.sin(q[0] * r) * Math.cos(best.p[0] * r) * Math.cos((best.p[1] - q[1]) * r);
+  return { hex: best.hex, callsign: query, lat: best.p[0], lon: ((best.p[1] + 540) % 360) - 180, altFt: null,
+           gsKt: hours > 0 ? d / hours : null, trackDeg: (Math.atan2(y, x) / r + 360) % 360,
+           onGround: false, seenAt: best.p[2], source: "saved trail" };
+}
+
+function fmtAgo(ms) {
+  const min = Math.round(ms / 60000);
+  return min < 60 ? `${min} min ago` : `${Math.floor(min / 60)} h ${String(min % 60).padStart(2, "0")} min ago`;
+}
+
+// Grey plane where the aircraft was last seen, with its trail.
+function showGhost(f) {
+  clearGhost();
+  if (!f) return;
+  const when = new Date(f.seenAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  ghost = L.marker([f.lat, f.lon], { icon: planeIcon(f.trackDeg, null, true), zIndexOffset: 500 })
+    .bindTooltip(`Last seen ${when} (${fmtAgo(Date.now() - f.seenAt)})<br>${f.onGround ? "on the ground"
+      : `${Math.round(f.altFt ?? 0).toLocaleString()} ft, ${Math.round(f.gsKt ?? 0)} kt`} · ${f.source}`,
+      { direction: "top", offset: [0, -14] })
+    .addTo(map);
+  if (!currentHex) {
+    trail = loadTrail(f.hex);
+    trailLine.setLatLngs(trail.map((p) => [p[0], p[1]]));
+  }
+}
+
+function clearGhost() {
+  if (ghost) { ghost.remove(); ghost = null; }
 }
 
 // ---------- radar value under the aircraft (WMS GetFeatureInfo) ----------
@@ -298,6 +406,44 @@ function describeDbz(v) {
   return `~${v.toFixed(0)} dBZ (${label})`;
 }
 
+// Canadian radar gives precipitation rate, not dBZ. Returns e.g.
+// {kind: "snow", value: 0.4, unit: "cm/h", label: "Light"} or null if no echo,
+// undefined if the point is outside Canadian coverage.
+async function canadaRadarAt(lat, lon) {
+  const d = 0.05;
+  let best;
+  for (const layer of CANADA_LAYERS) {
+    const params = new URLSearchParams({
+      service: "WMS", version: "1.1.1", request: "GetFeatureInfo", layers: layer, query_layers: layer,
+      srs: "EPSG:4326", bbox: [lon - d, lat - d, lon + d, lat + d].join(","),
+      width: "101", height: "101", x: "50", y: "50", info_format: "application/json",
+    });
+    const data = await getJson(`${CANADA_WMS}?${params}`, 8000);
+    const p = data.features?.[0]?.properties;
+    if (!p) continue; // outside coverage for this layer
+    if (best === undefined) best = null;
+    if (p.value > 0) {
+      best = { kind: layer.endsWith("RSNO") ? "snow" : "rain", value: p.value,
+               unit: layer.endsWith("RSNO") ? "cm/h" : "mm/h", label: p.class };
+    }
+  }
+  return best;
+}
+
+// One readout for any point: NWS dBZ in the US, ECCC rate in Canada.
+async function describeRadarAt(lat, lon) {
+  try {
+    const v = await radarValueAt(lat, lon);
+    if (v != null) return describeDbz(v);
+  } catch { /* fall through to Canada */ }
+  try {
+    const c = await canadaRadarAt(lat, lon);
+    if (c) return `${c.kind} ${c.value} ${c.unit}${c.label ? ` (${c.label.toLowerCase()})` : ""}`;
+    if (c === null) return "no echo";
+  } catch { /* ignore */ }
+  return lat > 24 && lat < 50 && lon > -125 && lon < -66 ? "no echo" : "no radar coverage here";
+}
+
 // Draw the panel legend from the same table so it matches the map.
 (function drawLegend() {
   const n = BNOB_STEPS.length;
@@ -355,16 +501,35 @@ function parseQuery(raw) {
   return (m ? m[1] : s).replace(/\s+/g, "").toUpperCase();
 }
 
+// Status line when no feed has the aircraft. A rate-limited feed is expected
+// now and then, so it's reported as a pause, not an error.
+function missingMessage(q, errors, paused, seen) {
+  const parts = [`${q} isn't on the ADS-B feeds right now (on the ground, not yet departed, or out of receiver range, e.g. over the ocean).`];
+  if (seen) parts.push(`Last seen ${fmtAgo(Date.now() - seen.seenAt)} (grey plane).`
+    + (!seen.onGround && seen.gsKt > 150 ? " The yellow dashed plane is its estimated position now." : ""));
+  parts.push("The route outlook is below.");
+  for (const p of paused) {
+    const min = Math.max(1, Math.ceil((p.untilMs - Date.now()) / 60000));
+    parts.push(`${p.name} asked us to slow down, so it's paused for ~${min} min; the other feeds are still checked every ${FLIGHT_POLL_MS / 1000} s.`);
+  }
+  if (errors.length) parts.push(`Errors: ${errors.join("; ")}`);
+  return parts.join(" ");
+}
+
 async function poll() {
   if (!query) return;
-  const { flight, errors, proxied } = await findFlight(query);
+  const { flight, errors, paused = [], proxied } = await findFlight(query);
   if (!flight) {
     if (errors.length && !proxied) {
       setStatus("The flight feeds block direct browser requests. Start the page with `python serve.py` and open http://localhost:8000 instead.", true);
       return;
     }
-    const why = errors.length ? ` Errors: ${errors.join("; ")}` : "";
-    setStatus(`${query} isn't visible on any ADS-B feed right now (not airborne, or out of receiver range).${why}`, errors.length > 0);
+    const seen = lastKnown(query);
+    setStatus(missingMessage(query, errors, paused, seen), errors.length > 0 && errors.length + paused.length >= FLIGHT_PROVIDERS.length);
+    $flight.hidden = true;  // live-position rows would all be "-"
+    if (!marker) showGhost(seen);
+    window.flightHud?.missing(query, seen);
+    if (typeof onFlightMissing === "function") onFlightMissing(query, seen);
     return;
   }
 
@@ -390,17 +555,19 @@ async function poll() {
     if ($follow.checked) map.panTo(pos, { animate: !!last });
   }
 
+  clearGhost();
+  rememberFlight(query, flight);
   renderFlight(flight);
+  window.flightHud?.flight(flight);
   const ageS = Math.round((Date.now() - flight.seenAt) / 1000);
   setStatus(`Tracking ${flight.callsign || flight.hex.toUpperCase()}, position ${ageS}s old.`);
 
   if (typeof onFlightUpdate === "function") onFlightUpdate(flight, pos);
+  if (typeof onLayersFlightUpdate === "function") onLayersFlightUpdate(flight);
 
-  try {
-    setField("dbz", describeDbz(await radarValueAt(flight.lat, flight.lon)));
-  } catch {
-    setField("dbz", "unavailable (outside CONUS radar or request blocked)");
-  }
+  const radarText = await describeRadarAt(flight.lat, flight.lon);
+  setField("dbz", radarText);
+  window.flightHud?.radar(radarText ? `Radar: ${radarText}` : "");
 }
 
 function startTracking(raw) {
@@ -415,6 +582,8 @@ function startTracking(raw) {
     marker.remove();
     marker = null;
   }
+  clearGhost();
+  window.flightHud?.searching(q);
   if (typeof resetPrediction === "function") resetPrediction();
   const url = new URL(window.location.href);
   url.searchParams.set("flight", q);
