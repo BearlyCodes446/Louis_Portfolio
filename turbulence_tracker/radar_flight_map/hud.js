@@ -28,6 +28,17 @@
   try { startFolded = localStorage.getItem(PANEL_KEY) === "1"; } catch { /* ignore */ }
   setFolded(startFolded);
 
+  // Remember which panel sections are open.
+  for (const d of $panel.querySelectorAll("details[data-key]")) {
+    const k = `rfm-sec-${d.dataset.key}`;
+    try { const v = localStorage.getItem(k); if (v != null) d.open = v === "1"; } catch { /* ignore */ }
+    d.addEventListener("toggle", () => { try { localStorage.setItem(k, d.open ? "1" : "0"); } catch { /* ignore */ } });
+  }
+
+  // Long status messages are clamped to three lines; click to expand.
+  const $status = document.getElementById("status");
+  $status.addEventListener("click", () => $status.classList.toggle("expanded"));
+
   // ---------- bottom bar ----------
   const el = (k) => $hud.querySelector(`[data-h="${k}"]`);
   const set = (k, v) => { const e = el(k); if (e) e.textContent = v ?? "–"; };
@@ -129,7 +140,7 @@
       set("aircraft", `last live fix ${new Date(e.lastFix.seenAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`);
       setStatusPill("est", e.arrived ? "Probably landed" : "Estimated");
       el("status").title = "No live ADS-B position; dead-reckoned along the predicted path";
-      set("alt", e.altFt == null ? "–" : `~${Math.round(e.altFt).toLocaleString()}`);
+      set("alt", e.altFt == null ? "–" : `~${(Math.round(e.altFt / 100) * 100).toLocaleString()}`);
       set("alt-fl", "last known");
       set("vrate", "no live data");
       set("speed", e.gsKt == null ? "–" : `~${Math.round(e.gsKt)}`);
