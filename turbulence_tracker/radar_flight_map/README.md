@@ -93,6 +93,32 @@ departed now at 480 kt. "Next hour" becomes "First hour" (after take-off).
 The map zooms to the route once. As soon as a feed sees the aircraft again,
 the live prediction replaces it.
 
+### When there's no live position
+
+Over the North Pacific there are no ADS-B ground receivers, so a long-haul
+flight can vanish from every feed for hours while it's still flying. The page
+remembers the last live fix (in `localStorage`; older versions' saved trails
+work too). If it was airborne within the last 20 hours, the page:
+
+- leaves a grey plane at the last fix,
+- predicts the path from that fix and moves a **yellow dashed plane** along it
+  at the last ground speed, with a dashed uncertainty ring (8% of the distance
+  dead-reckoned, at least 15 nm),
+- labels it "Estimated" in the bottom bar and explains it in the panel, and
+- runs the turbulence outlook from the estimated position.
+
+The live position replaces it as soon as a feed sees the aircraft again.
+With no recent fix, the page shows the planned route instead (below).
+
+### Layout
+
+The bottom bar always shows the callsign, route progress (origin to
+destination, nm and time to go), status (En route / Climbing / Descending / On
+ground / Estimated / Not visible), altitude, ground speed, heading, the
+next-hour turbulence level, clouds at cruise level and the age of the last
+position. The side panel folds away with its ✕ button or the **P** key, and
+the page remembers that choice.
+
 ### Reading the path
 
 Hover anywhere within about 60 pixels of the dashed path: the nearest stretch is

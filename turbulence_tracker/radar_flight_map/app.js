@@ -220,9 +220,9 @@ function altitudeColour(ft) {
   return "#e1bee7";
 }
 
-function planeIcon(trackDeg, altFt) {
+function planeIcon(trackDeg, altFt, ghosted = false) {
   const rot = trackDeg ?? 0;
-  const fill = altitudeColour(altFt);
+  const fill = ghosted ? "#7d8796" : altitudeColour(altFt);
   const svg = `
     <svg width="34" height="34" viewBox="0 0 24 24" style="transform: rotate(${rot}deg)">
       <path fill="${fill}" stroke="#111" stroke-width="0.6"
@@ -264,6 +264,76 @@ function addTrailPoint(f) {
   if (trail.length > TRAIL_MAX_POINTS) trail = trail.slice(-TRAIL_MAX_POINTS);
   trailLine.setLatLngs(trail.map((p) => [p[0], p[1]]));
   saveTrail(f.hex);
+}
+
+// ---------- last known position (for when the flight drops off the feeds) ----------
+
+const LAST_SEEN_MAX_MS = 24 * 3600 * 1000;
+let ghost = null;
+
+function rememberFlight(q, f) {
+  try { localStorage.setItem(`rfm-last-${q}`, JSON.stringify(f)); } catch { /* ignore */ }
+}
+
+function lastKnown(q) {
+  try {
+    const f = JSON.parse(localStorage.getItem(`rfm-last-${q}`));
+    if (f && Date.now() - f.seenAt < LAST_SEEN_MAX_MS) return f;
+  } catch { /* fall through */ }
+  return lastFromTrails();
+}
+
+// Older versions of the page only saved trails (per aircraft hex, no
+// callsign). Use the most recently updated one from the last 20 h, with speed
+// and heading worked out from its last two points.
+function lastFromTrails() {
+  let best = null;
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i);
+    if (!k?.startsWith("rfm-trail-")) continue;
+    try {
+      const t = JSON.parse(localStorage.getItem(k));
+      const p = t?.[t.length - 1];
+      if (p && Date.now() - p[2] < LAST_SEEN_MAX_MS && (!best || p[2] > best.p[2])) best = { hex: k.slice(10), t, p };
+    } catch { /* skip */ }
+  }
+  if (!best || best.t.length < 2) return null;
+  const n = best.t.length;
+  const q = best.t.findLast((x) => best.p[2] - x[2] >= 60000) || best.t[n - 2];
+  const hours = (best.p[2] - q[2]) / 3.6e6;
+  const r = Math.PI / 180;
+  const d = 2 * 3440.065 * Math.asin(Math.sqrt(Math.sin((best.p[0] - q[0]) * r / 2) ** 2
+    + Math.cos(q[0] * r) * Math.cos(best.p[0] * r) * Math.sin((best.p[1] - q[1]) * r / 2) ** 2));
+  const y = Math.sin((best.p[1] - q[1]) * r) * Math.cos(best.p[0] * r);
+  const x = Math.cos(q[0] * r) * Math.sin(best.p[0] * r) - Math.sin(q[0] * r) * Math.cos(best.p[0] * r) * Math.cos((best.p[1] - q[1]) * r);
+  return { hex: best.hex, callsign: query, lat: best.p[0], lon: ((best.p[1] + 540) % 360) - 180, altFt: null,
+           gsKt: hours > 0 ? d / hours : null, trackDeg: (Math.atan2(y, x) / r + 360) % 360,
+           onGround: false, seenAt: best.p[2], source: "saved trail" };
+}
+
+function fmtAgo(ms) {
+  const min = Math.round(ms / 60000);
+  return min < 60 ? `${min} min ago` : `${Math.floor(min / 60)} h ${String(min % 60).padStart(2, "0")} min ago`;
+}
+
+// Grey plane where the aircraft was last seen, with its trail.
+function showGhost(f) {
+  clearGhost();
+  if (!f) return;
+  const when = new Date(f.seenAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  ghost = L.marker([f.lat, f.lon], { icon: planeIcon(f.trackDeg, null, true), zIndexOffset: 500 })
+    .bindTooltip(`Last seen ${when} (${fmtAgo(Date.now() - f.seenAt)})<br>${f.onGround ? "on the ground"
+      : `${Math.round(f.altFt ?? 0).toLocaleString()} ft, ${Math.round(f.gsKt ?? 0)} kt`} · ${f.source}`,
+      { direction: "top", offset: [0, -14] })
+    .addTo(map);
+  if (!currentHex) {
+    trail = loadTrail(f.hex);
+    trailLine.setLatLngs(trail.map((p) => [p[0], p[1]]));
+  }
+}
+
+function clearGhost() {
+  if (ghost) { ghost.remove(); ghost = null; }
 }
 
 // ---------- radar value under the aircraft (WMS GetFeatureInfo) ----------
@@ -433,8 +503,11 @@ function parseQuery(raw) {
 
 // Status line when no feed has the aircraft. A rate-limited feed is expected
 // now and then, so it's reported as a pause, not an error.
-function missingMessage(q, errors, paused) {
-  const parts = [`${q} isn't on the ADS-B feeds right now (on the ground, not yet departed, or out of receiver range). Showing its route outlook below.`];
+function missingMessage(q, errors, paused, seen) {
+  const parts = [`${q} isn't on the ADS-B feeds right now (on the ground, not yet departed, or out of receiver range, e.g. over the ocean).`];
+  if (seen) parts.push(`Last seen ${fmtAgo(Date.now() - seen.seenAt)} (grey plane).`
+    + (!seen.onGround && seen.gsKt > 150 ? " The yellow dashed plane is its estimated position now." : ""));
+  parts.push("The route outlook is below.");
   for (const p of paused) {
     const min = Math.max(1, Math.ceil((p.untilMs - Date.now()) / 60000));
     parts.push(`${p.name} asked us to slow down, so it's paused for ~${min} min; the other feeds are still checked every ${FLIGHT_POLL_MS / 1000} s.`);
@@ -451,8 +524,12 @@ async function poll() {
       setStatus("The flight feeds block direct browser requests. Start the page with `python serve.py` and open http://localhost:8000 instead.", true);
       return;
     }
-    setStatus(missingMessage(query, errors, paused), errors.length > 0 && errors.length + paused.length >= FLIGHT_PROVIDERS.length);
-    if (typeof onFlightMissing === "function") onFlightMissing(query);
+    const seen = lastKnown(query);
+    setStatus(missingMessage(query, errors, paused, seen), errors.length > 0 && errors.length + paused.length >= FLIGHT_PROVIDERS.length);
+    $flight.hidden = true;  // live-position rows would all be "-"
+    if (!marker) showGhost(seen);
+    window.flightHud?.missing(query, seen);
+    if (typeof onFlightMissing === "function") onFlightMissing(query, seen);
     return;
   }
 
@@ -478,14 +555,19 @@ async function poll() {
     if ($follow.checked) map.panTo(pos, { animate: !!last });
   }
 
+  clearGhost();
+  rememberFlight(query, flight);
   renderFlight(flight);
+  window.flightHud?.flight(flight);
   const ageS = Math.round((Date.now() - flight.seenAt) / 1000);
   setStatus(`Tracking ${flight.callsign || flight.hex.toUpperCase()}, position ${ageS}s old.`);
 
   if (typeof onFlightUpdate === "function") onFlightUpdate(flight, pos);
   if (typeof onLayersFlightUpdate === "function") onLayersFlightUpdate(flight);
 
-  setField("dbz", await describeRadarAt(flight.lat, flight.lon));
+  const radarText = await describeRadarAt(flight.lat, flight.lon);
+  setField("dbz", radarText);
+  window.flightHud?.radar(radarText ? `Radar: ${radarText}` : "");
 }
 
 function startTracking(raw) {
@@ -500,6 +582,8 @@ function startTracking(raw) {
     marker.remove();
     marker = null;
   }
+  clearGhost();
+  window.flightHud?.searching(q);
   if (typeof resetPrediction === "function") resetPrediction();
   const url = new URL(window.location.href);
   url.searchParams.set("flight", q);

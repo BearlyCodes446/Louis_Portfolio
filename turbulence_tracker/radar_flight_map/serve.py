@@ -148,7 +148,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return self._send(400, b'{"ok":false,"error":"need callsign (and lat, lon if airborne)"}',
                               "application/json")
 
-        key = (callsign, q.get("origin"), q.get("dest"), "planned" if planned else "live")
+        # Live predictions depend on where the aircraft is, so the position
+        # (to ~0.5 degree) is part of the cache key.
+        where = "planned" if planned else (round(lat * 2) / 2, round(lon * 2) / 2)
+        key = (callsign, q.get("origin"), q.get("dest"), where)
         with _predict_lock:
             hit = _predict_cache.get(key)
         if hit and time.time() - hit[0] < PREDICT_TTL_S and not q.get("refresh"):

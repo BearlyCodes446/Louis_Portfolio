@@ -10,7 +10,10 @@
 <body>
   <div id="map"></div>
 
+  <button id="panel-open" class="panel-btn" type="button" title="Show details (P)" hidden>☰ Details</button>
+
   <aside id="panel">
+    <button id="panel-fold" class="panel-fold" type="button" title="Hide panel (P)" aria-label="Hide panel">✕</button>
     <form id="search">
       <input id="callsign" name="callsign" placeholder="Callsign or ICAO hex (e.g. KAL036)" autocomplete="off" spellcheck="false" />
       <button type="submit">Track</button>
@@ -78,10 +81,30 @@
     </p>
   </aside>
 
+  <footer id="hud" aria-label="Flight status">
+    <div class="cell id">
+      <div class="big mono" data-h="callsign">–</div>
+      <div class="sub" data-h="aircraft"></div>
+    </div>
+    <div class="cell route">
+      <div class="ends"><span class="mono" data-h="from">–</span><span class="mono" data-h="to">–</span></div>
+      <div class="track"><div class="done" data-h="progress"></div><div class="dot" data-h="plane" hidden>✈</div></div>
+      <div class="sub" data-h="route-note"></div>
+    </div>
+    <div class="cell"><div class="lab">Status</div><span class="pill wait" data-h="status">Searching</span></div>
+    <div class="cell"><div class="lab">Altitude <span data-h="alt-fl"></span></div><div class="big mono"><span data-h="alt">–</span><small> ft</small></div><div class="sub" data-h="vrate">–</div></div>
+    <div class="cell"><div class="lab">Ground speed</div><div class="big mono"><span data-h="speed">–</span><small> kt</small></div></div>
+    <div class="cell"><div class="lab">Heading</div><div class="big mono"><span class="arrow" data-h="heading-arrow">↑</span> <span data-h="heading">–</span></div></div>
+    <div class="cell"><div class="lab" data-h="turb-label">Turbulence, next hour</div><span class="badge" data-h="turb">–</span></div>
+    <div class="cell wide-only"><div class="lab" data-h="clouds-label">Clouds at cruise</div><div class="sub strong" data-h="clouds">–</div><div class="sub" data-h="radar">–</div></div>
+    <div class="cell wide-only"><div class="lab">Last position</div><div class="sub strong" data-h="updated">–</div></div>
+  </footer>
+
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
   <script src="providers.js"></script>
   <script src="app.js"></script>
   <script src="predict.js"></script>
   <script src="layers.js"></script>
+  <script src="hud.js"></script>
 </body>
 </html>

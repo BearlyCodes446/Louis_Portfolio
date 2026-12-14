@@ -156,6 +156,7 @@ function updateCloudReadout(lat, lon) {
   if (!el) return;
   const c = cloudCellAt(lat, lon);
   el.textContent = c ? cloudWords(c.cloud) : "-";
+  window.flightHud?.clouds(c ? cloudWords(c.cloud) : "–", cruiseFt != null ? `Clouds at ${fl(cruiseFt)}` : null);
 }
 
 $showClouds.addEventListener("change", () => {
