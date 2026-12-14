@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>Live flight over NWS radar</title>
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
   <link rel="stylesheet" href="style.css" />
@@ -13,6 +13,7 @@
   <button id="panel-open" class="panel-btn" type="button" title="Show details (P)" hidden>☰ Details</button>
 
   <aside id="panel">
+    <div class="grabber" aria-hidden="true"></div>
     <header class="p-head">
       <form id="search">
         <input id="callsign" name="callsign" placeholder="Callsign or hex, e.g. KAL036" autocomplete="off" spellcheck="false" />
@@ -120,11 +121,11 @@
       <div class="track"><div class="done" data-h="progress"></div><div class="dot" data-h="plane" hidden>✈</div></div>
       <div class="sub" data-h="route-note"></div>
     </div>
-    <div class="cell"><div class="lab">Status</div><span class="pill wait" data-h="status">Searching</span></div>
-    <div class="cell"><div class="lab">Altitude <span data-h="alt-fl"></span></div><div class="big mono"><span data-h="alt">–</span><small> ft</small></div><div class="sub" data-h="vrate">–</div></div>
-    <div class="cell"><div class="lab">Ground speed</div><div class="big mono"><span data-h="speed">–</span><small> kt</small></div></div>
-    <div class="cell"><div class="lab">Heading</div><div class="big mono"><span class="arrow" data-h="heading-arrow">↑</span> <span data-h="heading">–</span></div></div>
-    <div class="cell"><div class="lab" data-h="turb-label">Turbulence, next hour</div><span class="badge" data-h="turb">–</span></div>
+    <div class="cell c-status"><div class="lab">Status</div><span class="pill wait" data-h="status">Searching</span></div>
+    <div class="cell c-alt"><div class="lab">Altitude <span data-h="alt-fl"></span></div><div class="big mono"><span data-h="alt">–</span><small> ft</small></div><div class="sub" data-h="vrate">–</div></div>
+    <div class="cell c-speed"><div class="lab">Ground speed</div><div class="big mono"><span data-h="speed">–</span><small> kt</small></div></div>
+    <div class="cell c-hdg"><div class="lab">Heading</div><div class="big mono"><span class="arrow" data-h="heading-arrow">↑</span> <span data-h="heading">–</span></div></div>
+    <div class="cell c-turb"><div class="lab" data-h="turb-label">Turbulence, next hour</div><span class="badge" data-h="turb">–</span></div>
     <div class="cell wide-only"><div class="lab" data-h="clouds-label">Clouds at cruise</div><div class="sub strong" data-h="clouds">–</div><div class="sub" data-h="radar">–</div></div>
     <div class="cell wide-only"><div class="lab">Last position</div><div class="sub strong" data-h="updated">–</div></div>
   </footer>

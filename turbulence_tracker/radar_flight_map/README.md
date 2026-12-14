@@ -119,6 +119,19 @@ next-hour turbulence level, clouds at cruise level and the age of the last
 position. The side panel folds away with its ✕ button or the **P** key, and
 the page remembers that choice.
 
+On phones and tablets:
+
+- **Phone (portrait):** the bar becomes three compact rows (callsign, status
+  and turbulence; route progress; altitude, speed and heading). The panel is a
+  bottom sheet that starts folded ("☰ Details") and closes when you tap the
+  map. Zoom buttons are hidden, so use pinch to zoom.
+- **Phone (landscape):** a single squeezed bar so the map keeps its height.
+- **iPad:** the panel starts folded in portrait and open in landscape. The bar
+  drops the clouds and last-position cells below 900 px.
+- **Touch:** tap near the dashed path (within about 60 px) to pin that
+  stretch's card, and tap elsewhere to clear it. Touch targets are larger, and
+  the search box uses 16 px text so iOS doesn't zoom in on focus.
+
 ### Reading the path
 
 Hover anywhere within about 60 pixels of the dashed path: the nearest stretch is

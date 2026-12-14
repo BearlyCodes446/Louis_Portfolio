@@ -7,14 +7,17 @@
   const $panel = document.getElementById("panel");
   const $fold = document.getElementById("panel-fold");
   const $open = document.getElementById("panel-open");
-  const PANEL_KEY = "rfm-panel-folded";
+  // Small screens start with the panel folded so the map is usable; the
+  // choice is remembered separately for small and large screens.
+  const small = window.matchMedia("(max-width: 900px)");
+  const panelKey = () => `rfm-panel-folded-${small.matches ? "small" : "large"}`;
 
   // ---------- foldable panel ----------
   function setFolded(folded) {
     document.body.classList.toggle("panel-folded", folded);
     $panel.setAttribute("aria-hidden", folded ? "true" : "false");
     $open.hidden = !folded;
-    try { localStorage.setItem(PANEL_KEY, folded ? "1" : "0"); } catch { /* private mode */ }
+    try { localStorage.setItem(panelKey(), folded ? "1" : "0"); } catch { /* private mode */ }
     setTimeout(() => map.invalidateSize(), 220);
   }
   $fold.addEventListener("click", () => setFolded(true));
@@ -24,9 +27,17 @@
       setFolded(!document.body.classList.contains("panel-folded"));
     }
   });
-  let startFolded = false;
-  try { startFolded = localStorage.getItem(PANEL_KEY) === "1"; } catch { /* ignore */ }
-  setFolded(startFolded);
+  function initialFold() {
+    let v = null;
+    try { v = localStorage.getItem(panelKey()); } catch { /* ignore */ }
+    return v == null ? small.matches : v === "1";
+  }
+  setFolded(initialFold());
+  small.addEventListener("change", () => setFolded(initialFold()));
+  // Phone: tapping the map closes the sheet so it isn't in the way.
+  map.on("click", () => {
+    if (window.matchMedia("(max-width: 600px)").matches && !document.body.classList.contains("panel-folded")) setFolded(true);
+  });
 
   // Remember which panel sections are open.
   for (const d of $panel.querySelectorAll("details[data-key]")) {

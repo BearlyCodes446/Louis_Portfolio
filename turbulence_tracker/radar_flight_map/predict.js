@@ -92,22 +92,24 @@ function clearHover() {
   hoverIdx = -1;
 }
 
-function nearestSegment(pt) {
+function nearestSegment(pt, maxPx = HOVER_PX) {
   let best = null;
   for (let i = 0; i < hoverSegs.length; i++) {
     const { a, b } = hoverSegs[i];
     const pa = map.latLngToContainerPoint(a), pb = map.latLngToContainerPoint(b);
     const d = L.LineUtil.pointToSegmentDistance(pt, pa, pb);
-    if (d <= HOVER_PX && (!best || d < best.d)) best = { i, d, pa, pb };
+    if (d <= maxPx && (!best || d < best.d)) best = { i, d, pa, pb };
   }
   return best;
 }
 
-map.on("mousemove", (e) => {
-  if (!hoverSegs.length || !map.hasLayer(predictLayer)) return;
-  const hit = nearestSegment(e.containerPoint);
-  if (!hit) { if (hoverIdx !== -1) clearHover(); return; }
-  const snapPt = L.LineUtil.closestPointOnSegment(e.containerPoint, hit.pa, hit.pb);
+const TAP_PX = 44;            // touch: a fingertip is less precise than a cursor
+
+function showSegmentAt(pt, maxPx) {
+  if (!hoverSegs.length || !map.hasLayer(predictLayer)) return false;
+  const hit = nearestSegment(pt, maxPx);
+  if (!hit) { if (hoverIdx !== -1) clearHover(); return false; }
+  const snapPt = L.LineUtil.closestPointOnSegment(pt, hit.pa, hit.pb);
   const snap = map.containerPointToLatLng(snapPt);
   const seg = hoverSegs[hit.i];
   if (hit.i !== hoverIdx) {
@@ -128,8 +130,24 @@ map.on("mousemove", (e) => {
                          fillOpacity: 1, interactive: false }).addTo(hoverLayer);
   hoverCard.setLatLng(snap);
   if (!map.hasLayer(hoverCard)) hoverCard.addTo(map);
+  return true;
+}
+
+// Mouse: follow the cursor. Touch (phones, iPads): tap near the path to pin a
+// segment's card; tap elsewhere to clear it. Clicks do the same with a mouse.
+let lastTouch = 0;
+map.getContainer().addEventListener("touchstart", () => { lastTouch = Date.now(); }, { passive: true });
+map.on("mousemove", (e) => {
+  if (Date.now() - lastTouch < 800) return;  // emulated mouse event after a tap
+  showSegmentAt(e.containerPoint, HOVER_PX);
 });
-map.on("mouseout zoomstart movestart", clearHover);
+map.on("click", (e) => {
+  const touch = Date.now() - lastTouch < 800;
+  if (!showSegmentAt(e.containerPoint, touch ? HOVER_PX : TAP_PX)) clearHover();
+});
+map.on("zoomstart", clearHover);
+map.on("mouseout movestart", () => { if (Date.now() - lastTouch > 800) clearHover(); });
+
 
 function drawPrediction(data, refLon) {
   predictLayer.clearLayers();

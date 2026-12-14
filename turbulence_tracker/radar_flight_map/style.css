@@ -1,5 +1,5 @@
 html, body { margin: 0; height: 100%; }
-#map { position: absolute; inset: 0 0 var(--hud-h) 0; }
+#map { position: absolute; inset: 0 0 var(--hud-h) 0; z-index: 0; }
 :root { --hud-h: 68px; }
 
 /* ---- shared type scale (panel, bottom bar, map tooltips) ---- */
@@ -86,9 +86,6 @@ dd { margin: 0; font-variant-numeric: tabular-nums; text-align: right; }
 .plane-icon { background: none; border: 0; }
 .plane-icon svg { filter: drop-shadow(0 0 2px #000); }
 
-@media (max-width: 600px) {
-  #panel { top: auto; bottom: var(--hud-h); right: 0; left: 0; width: auto; max-height: 45%; border-radius: 10px 10px 0 0; }
-}
 
 .pathkey { display: flex; flex-wrap: wrap; gap: 5px 12px; color: var(--dim); font-size: 11.5px; }
 .pathkey .dash { display: inline-block; width: 18px; border-top: 3px dashed; margin-right: 4px; vertical-align: middle; }
@@ -142,5 +139,86 @@ body.panel-folded #panel { transform: translateX(calc(100% + 24px)); opacity: 0;
 #hud .pill.off { background: #3a4352; color: #c9d1dc; }
 #hud .pill.wait { background: #24406e; color: #cfe0ff; }
 #hud .badge { align-self: flex-start; }
-@media (max-width: 900px) { #hud .wide-only { display: none; } }
+
 #hud .pill.est { background: #5c4a0e; color: #ffe08a; border: 1px dashed #ffd54f; }
+
+/* ================= responsive: iPad and phone ================= */
+.grabber { display: none; }
+#hud { padding-bottom: env(safe-area-inset-bottom); }
+
+/* Touch devices: bigger targets */
+@media (pointer: coarse) {
+  .icon-btn { width: 36px; height: 36px; font-size: 16px; }
+  .switch { padding: 8px 0; }
+  .p-sec > summary { padding: 14px 0; }
+  #search input { padding: 10px 10px; font-size: 16px; }  /* 16px stops iOS zooming on focus */
+  .panel-btn { padding: 10px 14px; }
+  .leaflet-touch .leaflet-bar a { width: 36px; height: 36px; line-height: 36px; }
+}
+
+/* Tablets and phones: one-line attribution (tap to read it all) */
+@media (max-width: 1100px), (pointer: coarse) {
+  .leaflet-control-attribution { font-size: 9.5px; max-width: 100vw; white-space: nowrap; overflow: hidden;
+                                 text-overflow: ellipsis; box-sizing: border-box; }
+  .leaflet-control-attribution:active, .leaflet-control-attribution:hover { white-space: normal; }
+}
+
+/* iPad (and small laptops) */
+@media (max-width: 1100px) {
+  #hud .cell { padding: 6px 11px; }
+  #hud .big { font-size: 18px; }
+  #hud .route { min-width: 150px; }
+  #panel { width: 300px; }
+}
+@media (max-width: 900px) {
+  #hud .wide-only { display: none; }
+  #hud .lab { font-size: 9.5px; }
+}
+
+/* Phone */
+@media (max-width: 600px) {
+  :root { --hud-h: calc(150px + env(safe-area-inset-bottom)); }
+  .leaflet-control-zoom { display: none; }  /* pinch to zoom */
+  #hud { display: grid; overflow: hidden;
+         grid-template-columns: 1fr auto auto; grid-template-rows: auto auto auto;
+         grid-template-areas: "id status turb" "route route route" "alt speed hdg"; }
+  #hud .cell { border-right: 0; padding: 4px 12px; }
+  #hud .id { grid-area: id; padding-top: 8px; }
+  #hud .id .big { font-size: 18px; }
+  #hud .c-status { grid-area: status; align-items: flex-end; padding-top: 8px; }
+  #hud .c-turb { grid-area: turb; align-items: flex-end; padding-top: 8px; }
+  #hud .c-status .lab, #hud .c-turb .lab { display: none; }
+  #hud .route { grid-area: route; max-width: none; min-width: 0; padding-top: 0; padding-bottom: 0; }
+  #hud .route .ends { font-size: 12px; }
+  #hud .c-alt { grid-area: alt; }
+  #hud .c-speed { grid-area: speed; }
+  #hud .c-hdg { grid-area: hdg; align-items: flex-end; }
+  #hud .c-alt, #hud .c-speed, #hud .c-hdg { border-top: 1px solid var(--line); padding-bottom: 6px; }
+  #hud .big { font-size: 16px; }
+  #hud .sub { font-size: 10.5px; }
+  #hud .c-alt .sub { display: none; }
+
+  /* Side panel becomes a bottom sheet above the bar */
+  #panel { top: auto; left: 0; right: 0; bottom: var(--hud-h); width: auto; max-height: 62%; background: #12161e;
+           border-radius: 14px 14px 0 0; border-bottom: 0; }
+  body.panel-folded #panel { transform: translateY(calc(100% + var(--hud-h))); }
+  .grabber { display: block; width: 36px; height: 4px; border-radius: 2px; background: #3a4352; margin: 8px auto 0; }
+  .p-head { padding-top: 6px; }
+  .panel-btn { top: 10px; right: 10px; }
+}
+
+/* Phone in landscape: short screen, so keep the single-row bar but squeeze it */
+@media (max-height: 500px) and (orientation: landscape) {
+  :root { --hud-h: calc(58px + env(safe-area-inset-bottom)); }
+  #hud .cell { padding: 4px 9px; }
+  #hud .big { font-size: 15px; }
+  #hud .sub { font-size: 10px; }
+  #hud .route { min-width: 100px; }
+  #hud .route .sub, #hud .c-alt .sub { display: none; }
+  #hud .lab { font-size: 9px; }
+  #panel { max-height: calc(100% - var(--hud-h) - 16px); top: 8px; }
+  #hud .c-turb .lab, #hud .c-status .lab { display: none; }
+  .leaflet-control-zoom { display: none; }
+  .panel-btn { top: 8px; right: 8px; padding: 7px 12px; }
+}
+.leaflet-interactive:focus { outline: none; }
