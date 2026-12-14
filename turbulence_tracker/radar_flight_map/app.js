@@ -243,6 +243,20 @@ function loadTrail(hex) {
   }
 }
 
+// Drop saved trails nobody has updated in a week, so localStorage doesn't fill up.
+(function pruneTrails() {
+  const cutoff = Date.now() - 7 * 24 * 3600 * 1000;
+  try {
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const k = localStorage.key(i);
+      if (!k?.startsWith("rfm-trail-") && !k?.startsWith("rfm-last-")) continue;
+      const v = JSON.parse(localStorage.getItem(k));
+      const t = Array.isArray(v) ? v[v.length - 1]?.[2] : v?.seenAt;
+      if (!t || t < cutoff) localStorage.removeItem(k);
+    }
+  } catch { /* storage disabled or corrupt entry: ignore */ }
+})();
+
 function saveTrail(hex) {
   try {
     localStorage.setItem(trailKey(hex), JSON.stringify(trail.slice(-TRAIL_MAX_POINTS)));
@@ -287,17 +301,20 @@ function lastKnown(q) {
 // callsign). Use the most recently updated one from the last 20 h, with speed
 // and heading worked out from its last two points.
 function lastFromTrails() {
-  let best = null;
+  let best = null, candidates = 0;
   for (let i = 0; i < localStorage.length; i++) {
     const k = localStorage.key(i);
     if (!k?.startsWith("rfm-trail-")) continue;
     try {
       const t = JSON.parse(localStorage.getItem(k));
       const p = t?.[t.length - 1];
-      if (p && Date.now() - p[2] < LAST_SEEN_MAX_MS && (!best || p[2] > best.p[2])) best = { hex: k.slice(10), t, p };
+      if (!p || Date.now() - p[2] >= LAST_SEEN_MAX_MS) continue;
+      candidates++;
+      if (!best || p[2] > best.p[2]) best = { hex: k.slice(10), t, p };
     } catch { /* skip */ }
   }
-  if (!best || best.t.length < 2) return null;
+  // Trails don't record the callsign, so only trust this when it's unambiguous.
+  if (!best || best.t.length < 2 || candidates > 1) return null;
   const n = best.t.length;
   const q = best.t.findLast((x) => best.p[2] - x[2] >= 60000) || best.t[n - 2];
   const hours = (best.p[2] - q[2]) / 3.6e6;
@@ -323,7 +340,8 @@ function showGhost(f) {
   const when = new Date(f.seenAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
   ghost = L.marker([f.lat, f.lon], { icon: planeIcon(f.trackDeg, null, true), zIndexOffset: 500 })
     .bindTooltip(`Last seen ${when} (${fmtAgo(Date.now() - f.seenAt)})<br>${f.onGround ? "on the ground"
-      : `${Math.round(f.altFt ?? 0).toLocaleString()} ft, ${Math.round(f.gsKt ?? 0)} kt`} · ${f.source}`,
+      : [f.altFt != null ? `${Math.round(f.altFt).toLocaleString()} ft` : null,
+         f.gsKt != null ? `${Math.round(f.gsKt)} kt` : null].filter(Boolean).join(", ")} · ${esc(f.source)}`,
       { direction: "top", offset: [0, -14] })
     .addTo(map);
   if (!currentHex) {
@@ -516,9 +534,26 @@ function missingMessage(q, errors, paused, seen) {
   return parts.join(" ");
 }
 
+// One poll at a time: a slow feed (OpenSky can take 20 s) must not let polls
+// pile up, and a result for a callsign the user has since replaced is dropped.
+let polling = false;
 async function poll() {
-  if (!query) return;
-  const { flight, errors, paused = [], proxied } = await findFlight(query);
+  if (!query || polling) return;
+  polling = true;
+  const asked = query;
+  try {
+    await pollOnce(asked);
+  } catch (e) {
+    console.error("poll failed", e);
+    if (asked === query) setStatus(`Update failed: ${e.message || e}`, true);
+  } finally {
+    polling = false;
+  }
+}
+
+async function pollOnce(asked) {
+  const { flight, errors, paused = [], proxied } = await findFlight(asked);
+  if (asked !== query) return;
   if (!flight) {
     if (errors.length && !proxied) {
       setStatus("The flight feeds block direct browser requests. Start the page with `python serve.py` and open http://localhost:8000 instead.", true);

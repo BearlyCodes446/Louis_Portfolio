@@ -24,9 +24,9 @@ function fmtTime(iso) {
 
 // ---------- turbulence ----------
 
-let turbTimer = null;
 let turbAt = 0;
 let turbKey = "";
+let turbSeq = 0;
 
 async function loadTurbulence(force = false) {
   if (!$showTurb.checked) return;
@@ -38,9 +38,11 @@ async function loadTurbulence(force = false) {
   if (!force && key === turbKey && Date.now() - turbAt < TURB_REFRESH_MS) return;
   const params = new URLSearchParams({ lat0: box[0], lon0: box[1], lat1: box[2], lon1: box[3] });
   if (cruiseFt != null) params.set("alt", Math.round(cruiseFt));
+  const seq = ++turbSeq;
   try {
     const res = await fetch(`/api/turbulence?${params}`);
-    const data = await res.json();
+    const data = await res.json().catch(() => ({ ok: false, error: `server answered ${res.status}` }));
+    if (seq !== turbSeq) return;  // a newer request (map moved again) has been sent
     if (!data.ok) throw new Error(data.error);
     turbKey = key;
     turbAt = Date.now();
@@ -58,7 +60,7 @@ function drawTurbulence(data) {
       color: col, weight: 2, opacity: 0.9, fillColor: col,
       fillOpacity: a.current ? 0.18 : 0.07, dashArray: a.current ? null : "6 6",
     }).bindTooltip(
-      `<b>${a.source} ${a.severity || ""} turbulence</b><br>${fl(a.base_ft)} to ${fl(a.top_ft)}`
+      `<b>${esc(a.source)} ${esc(a.severity)} turbulence</b><br>${fl(a.base_ft)} to ${fl(a.top_ft)}`
       + `<br>valid ${fmtTime(a.valid_from)} to ${fmtTime(a.valid_to)}${a.current ? "" : " (forecast)"}`,
       { sticky: true },
     ).addTo(turbLayer);
@@ -73,8 +75,8 @@ function drawTurbulence(data) {
         iconSize: [18, 16], iconAnchor: [9, 10],
       }),
     }).bindTooltip(
-      `<b>PIREP ${p.intensity}${p.type ? " " + p.type : ""}</b> at ${fl(p.alt_ft)}`
-      + `<br>${p.aircraft || ""} ${ageMin != null ? `${ageMin} min ago` : ""}<br><span class="raw">${p.raw || ""}</span>`,
+      `<b>PIREP ${esc(p.intensity)}${p.type ? " " + esc(p.type) : ""}</b> at ${fl(p.alt_ft)}`
+      + `<br>${esc(p.aircraft)} ${ageMin != null ? `${ageMin} min ago` : ""}<br><span class="raw">${esc(p.raw)}</span>`,
       { direction: "top" },
     ).addTo(turbLayer);
   }
@@ -95,6 +97,7 @@ $showTurb.addEventListener("change", () => ($showTurb.checked ? loadTurbulence(t
 let cloudAt = 0;
 let cloudCentre = null;
 let cloudData = null;
+let cloudSeq = 0;
 
 function cloudCellAt(lat, lon) {
   if (!cloudData) return null;
@@ -113,9 +116,12 @@ async function loadClouds(lat, lon, force = false) {
   if (!force && !moved && Date.now() - cloudAt < CLOUD_REFRESH_MS) return;
   cloudAt = Date.now();
   cloudCentre = [lat, lon];
+  const seq = ++cloudSeq;
   try {
     const params = new URLSearchParams({ lat: lat.toFixed(2), lon: lon.toFixed(2), alt: Math.round(cruiseFt) });
-    const data = await (await fetch(`/api/clouds?${params}`)).json();
+    const res = await fetch(`/api/clouds?${params}`);
+    const data = await res.json().catch(() => ({ ok: false, error: `server answered ${res.status}` }));
+    if (seq !== cloudSeq) return;
     if (!data.ok) throw new Error(data.error);
     cloudData = data;
     drawClouds(data);

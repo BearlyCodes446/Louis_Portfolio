@@ -18,7 +18,9 @@ map and live position work with the standard library alone.
 import argparse
 import http.server
 import json
+import math
 import os
+import re
 import sys
 import threading
 import time
@@ -49,6 +51,53 @@ _predict_cache = {}
 _predict_lock = threading.Lock()
 USER_AGENT = "radar-flight-map/1.0 (+https://github.com/BearlyCodes446/Louis_Portfolio)"
 TIMEOUT_S = 20
+
+
+# Query parameters go into upstream URLs (hexdb.io, OpenSky), so they're
+# checked against what real values look like before anything is fetched.
+CALLSIGN_RE = re.compile(r"^[A-Z0-9]{2,8}$")
+HEX_RE = re.compile(r"^[0-9a-f]{6}$")
+AIRPORT_RE = re.compile(r"^[A-Z0-9]{3,4}$")
+CACHE_MAX = 300  # entries in _predict_cache (predictions + map layers)
+
+
+def _num(q, key, lo, hi, default=None):
+    """A finite float in [lo, hi] from the query, or default when absent."""
+    raw = q.get(key)
+    if raw in (None, ""):
+        if default is None:
+            raise ValueError(f"missing {key}")
+        return default
+    v = float(raw)
+    if not math.isfinite(v) or not lo <= v <= hi:
+        raise ValueError(f"{key} out of range")
+    return v
+
+
+def _match(q, key, pattern, transform=str.upper):
+    """An optional parameter that must match pattern; None when absent."""
+    raw = q.get(key)
+    if raw in (None, ""):
+        return None
+    v = transform(raw.strip())
+    if not pattern.match(v):
+        raise ValueError(f"bad {key}")
+    return v
+
+
+def _cache_get(key, ttl):
+    with _predict_lock:
+        hit = _predict_cache.get(key)
+    return hit[1] if hit and time.time() - hit[0] < ttl else None
+
+
+def _cache_put(key, body):
+    """Store, keeping the cache bounded (oldest entries go first)."""
+    with _predict_lock:
+        _predict_cache.pop(key, None)
+        _predict_cache[key] = (time.time(), body)
+        while len(_predict_cache) > CACHE_MAX:
+            _predict_cache.pop(next(iter(_predict_cache)))
 
 
 def _retry_after(headers, default):
@@ -140,22 +189,27 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # Without lat/lon this is the "planned" outlook for a flight that isn't
         # visible right now: the whole route, timed as if it departed now.
         try:
-            callsign = q["callsign"].strip().upper()
+            callsign = _match(q, "callsign", CALLSIGN_RE)
+            if callsign is None:
+                raise ValueError("missing callsign")
             planned = not q.get("lat") or not q.get("lon")
-            lat, lon = (None, None) if planned else (float(q["lat"]), float(q["lon"]))
-            alt, gs = float(q.get("alt") or 35000), float(q.get("gs") or 0)
-        except (KeyError, ValueError):
-            return self._send(400, b'{"ok":false,"error":"need callsign (and lat, lon if airborne)"}',
-                              "application/json")
+            lat, lon = (None, None) if planned else (_num(q, "lat", -90, 90), _num(q, "lon", -180, 180))
+            alt = _num(q, "alt", -2000, 60000, 35000)
+            gs = _num(q, "gs", 0, 1000, 0)
+            origin = _match(q, "origin", AIRPORT_RE)
+            dest = _match(q, "dest", AIRPORT_RE)
+            hex_id = _match(q, "hex", HEX_RE, str.lower)
+        except ValueError as e:
+            msg = {"ok": False, "error": f"{e}; need callsign (2-8 letters/digits), and lat/lon if airborne"}
+            return self._send(400, json.dumps(msg).encode(), "application/json")
 
         # Live predictions depend on where the aircraft is, so the position
         # (to ~0.5 degree) is part of the cache key.
         where = "planned" if planned else (round(lat * 2) / 2, round(lon * 2) / 2)
-        key = (callsign, q.get("origin"), q.get("dest"), where)
-        with _predict_lock:
-            hit = _predict_cache.get(key)
-        if hit and time.time() - hit[0] < PREDICT_TTL_S and not q.get("refresh"):
-            return self._send(200, hit[1], "application/json")
+        key = (callsign, origin, dest, where)
+        cached = None if q.get("refresh") else _cache_get(key, PREDICT_TTL_S)
+        if cached:
+            return self._send(200, cached, "application/json")
 
         try:
             if str(REPO_ROOT) not in sys.path:
@@ -165,38 +219,40 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             msg = {"ok": False, "error": f"predicted path needs numpy, pandas and requests ({e})"}
             return self._send(500, json.dumps(msg).encode(), "application/json")
         try:
-            out = predict(callsign, lat, lon, alt, gs, origin=q.get("origin"),
-                          destination=q.get("dest"), icao24=q.get("hex"))
+            out = predict(callsign, lat, lon, alt, gs, origin=origin,
+                          destination=dest, icao24=hex_id)
         except Exception as e:
             traceback.print_exc()
             msg = {"ok": False, "error": f"{type(e).__name__}: {e}"}
             return self._send(502, json.dumps(msg).encode(), "application/json")
         body = json.dumps(out, default=str).encode()
         if out.get("ok"):
-            with _predict_lock:
-                _predict_cache[key] = (time.time(), body)
+            _cache_put(key, body)
         return self._send(200, body, "application/json")
 
     def _layer(self, kind):
         """/api/turbulence?lat0&lon0&lat1&lon1&alt  and  /api/clouds?lat&lon&alt"""
         q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query))
         try:
-            alt = float(q["alt"]) if q.get("alt") else None
+            alt = _num(q, "alt", -2000, 60000) if q.get("alt") else None
             if kind == "turbulence":
-                box = tuple(round(float(q[k]), 0) for k in ("lat0", "lon0", "lat1", "lon1"))
+                box = (round(_num(q, "lat0", -90, 90)), round(_num(q, "lon0", -540, 540)),
+                       round(_num(q, "lat1", -90, 90)), round(_num(q, "lon1", -540, 540)))
+                if box[0] > box[2] or box[1] > box[3]:
+                    raise ValueError("box corners reversed")
                 key = (kind, box, None if alt is None else round(alt, -3))
                 ttl = 300
             else:
-                lat, lon = round(float(q["lat"]), 0), round(float(q["lon"]), 0)
+                lat, lon = round(_num(q, "lat", -90, 90)), round(_num(q, "lon", -180, 180))
                 key = (kind, lat, lon, round(alt or 35000, -3))
                 ttl = 900
-        except (KeyError, ValueError):
-            return self._send(400, b'{"ok":false,"error":"bad parameters"}', "application/json")
+        except ValueError as e:
+            msg = {"ok": False, "error": f"bad parameters: {e}"}
+            return self._send(400, json.dumps(msg).encode(), "application/json")
 
-        with _predict_lock:
-            hit = _predict_cache.get(key)
-        if hit and time.time() - hit[0] < ttl:
-            return self._send(200, hit[1], "application/json")
+        cached = _cache_get(key, ttl)
+        if cached:
+            return self._send(200, cached, "application/json")
         try:
             if str(REPO_ROOT) not in sys.path:
                 sys.path.insert(0, str(REPO_ROOT))
@@ -211,8 +267,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             msg = {"ok": False, "error": f"{type(e).__name__}: {e}"}
             return self._send(502, json.dumps(msg).encode(), "application/json")
         body = json.dumps(out, default=str).encode()
-        with _predict_lock:
-            _predict_cache[key] = (time.time(), body)
+        if out.get("ok", True):
+            _cache_put(key, body)
         return self._send(200, body, "application/json")
 
     def _send(self, status, body, content_type):
@@ -230,7 +286,14 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # Don't let the browser keep stale copies of the page's JS/CSS after a git pull.
         if not self.path.startswith(("/proxy/", "/api/")):
             self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
         super().end_headers()
+
+    def list_directory(self, path):
+        # Only the page's own files are served; don't advertise the folder.
+        self.send_error(404, "Not found")
+        return None
 
 
 def main():
@@ -241,6 +304,9 @@ def main():
     root = Path(__file__).resolve().parent
     server = http.server.ThreadingHTTPServer((args.bind, args.port), partial(Handler, directory=str(root)))
     print(f"Radar flight map: http://localhost:{args.port}/?flight=KAL036")
+    if args.bind not in ("127.0.0.1", "localhost", "::1"):
+        print(f"[serve] listening on {args.bind}: anyone on this network can use the page and its proxy. "
+              "Use it on a trusted network only.", file=sys.stderr)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

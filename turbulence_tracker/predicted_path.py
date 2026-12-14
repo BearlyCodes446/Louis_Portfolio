@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Callable, Optional
@@ -62,6 +63,7 @@ GetJson = Callable[..., object]
 # --------------------------------------------------------------------------
 
 _token = {"value": None, "expires": 0.0}
+_token_lock = threading.Lock()  # serve.py is threaded; fetch one token, not one per request
 
 
 def _opensky_headers():
@@ -73,15 +75,16 @@ def _opensky_headers():
     headers = {"User-Agent": USER_AGENT}
     if not (cid and secret):
         return headers
-    if _token["value"] is None or time.time() > _token["expires"] - 60:
-        import requests
-        r = requests.post(OPENSKY_TOKEN_URL, timeout=20, data={
-            "grant_type": "client_credentials", "client_id": cid, "client_secret": secret})
-        r.raise_for_status()
-        body = r.json()
-        _token["value"] = body["access_token"]
-        _token["expires"] = time.time() + float(body.get("expires_in", 1800))
-    headers["Authorization"] = f"Bearer {_token['value']}"
+    with _token_lock:
+        if _token["value"] is None or time.time() > _token["expires"] - 60:
+            import requests
+            r = requests.post(OPENSKY_TOKEN_URL, timeout=20, data={
+                "grant_type": "client_credentials", "client_id": cid, "client_secret": secret})
+            r.raise_for_status()
+            body = r.json()
+            _token["value"] = body["access_token"]
+            _token["expires"] = time.time() + float(body.get("expires_in", 1800))
+        headers["Authorization"] = f"Bearer {_token['value']}"
     return headers
 
 
@@ -105,10 +108,16 @@ def _cached(key: str, fn: Callable[[], object], max_age_s: Optional[float] = Non
     CACHE_DIR.mkdir(exist_ok=True)
     path = CACHE_DIR / (key.replace("/", "_") + ".json")
     if path.exists() and (max_age_s is None or time.time() - path.stat().st_mtime < max_age_s):
-        return json.loads(path.read_text())
+        try:
+            return json.loads(path.read_text())
+        except (OSError, ValueError):
+            path.unlink(missing_ok=True)  # truncated or corrupt: fetch again
     value = fn()
     if value is not None:
-        path.write_text(json.dumps(value))
+        # Write to a temp file and rename, so a concurrent reader never sees half a file.
+        tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(value))
+        os.replace(tmp, path)
     return value
 
 

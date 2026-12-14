@@ -11,6 +11,12 @@ const KT_PER_MS = 1.94384;
 
 const HEX_RE = /^[0-9a-f]{6}$/i;
 
+// Escape text from feeds before it goes into Leaflet tooltips, which are HTML.
+// PIREP text, advisory names, callsigns etc. come from third parties.
+function esc(v) {
+  return String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
 function isHex(q) {
   return HEX_RE.test(q);
 }
@@ -161,5 +167,5 @@ async function findFlight(query, providers = FLIGHT_PROVIDERS, nowMs = Date.now(
 }
 
 if (typeof module !== "undefined") {
-  module.exports = { findFlight, fromReadsb, isHex, hasProxy, FLIGHT_PROVIDERS, providerState };
+  module.exports = { findFlight, fromReadsb, isHex, hasProxy, esc, FLIGHT_PROVIDERS, providerState };
 }

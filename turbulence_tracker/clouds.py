@@ -104,7 +104,7 @@ def cloud_cover_at(lats: Iterable[float], lons: Iterable[float], alt_ft: float,
             t = pd.to_datetime(h["time"], utc=True)
             j = int(np.argmin(np.abs((t - when[i]).total_seconds())))
 
-            def at_level(prefix):
+            def at_level(prefix, h=h, j=j):
                 a, b = h.get(f"{prefix}_{lo}hPa"), h.get(f"{prefix}_{up}hPa")
                 va = a[j] if a else None
                 vb = b[j] if b else None

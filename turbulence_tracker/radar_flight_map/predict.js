@@ -79,7 +79,7 @@ function segmentCard(s) {
   const rows = [
     `<b>${scoreWord(s.score)}</b> <span class="muted">score ${s.score.toFixed(1)} / 7</span>`,
     `ETA ${s.eta_min != null ? "+" + fmtEta(s.eta_min) : "unknown"}`,
-    s.advisories ? `Advisory: ${s.advisories}` : null,
+    s.advisories ? `Advisory: ${esc(s.advisories)}` : null,
     s.pirep_score > 0 ? `Pilot reports nearby: ${s.pirep_score.toFixed(1)}` : null,
     s.cloud_pct != null ? `Cloud at cruise: ${Math.round(s.cloud_pct)}%` : null,
   ];
@@ -163,7 +163,7 @@ function drawPrediction(data, refLon) {
   for (const h of data.history || []) {
     L.polyline(unwrap(h.path, refLon), {
       color: "#9aa5b5", weight: 1.5, opacity: 0.45, dashArray: "2 6", interactive: true,
-    }).bindTooltip(`KAL past flight ${h.date} (${h.icao24.toUpperCase()})`, { sticky: true })
+    }).bindTooltip(`${esc(data.callsign || query)} on ${esc(h.date)} (${esc(h.icao24.toUpperCase())})`, { sticky: true })
       .addTo(predictLayer);
   }
 
@@ -190,7 +190,7 @@ function drawPrediction(data, refLon) {
   if (dest) {
     const [[la, lo]] = unwrap([[dest.lat, dest.lon]], prev);
     L.circleMarker([la, lo], { radius: 4, color: "#fff", weight: 1.5, fillColor: "#2f7cf6", fillOpacity: 1 })
-      .bindTooltip(dest.iata || dest.icao, { permanent: true, direction: "right", className: "eta-label" })
+      .bindTooltip(esc(dest.iata || dest.icao), { permanent: true, direction: "right", className: "eta-label" })
       .addTo(predictLayer);
   }
 }
@@ -462,7 +462,7 @@ async function estimateFlight(callsign, seen) {
                   fillColor: "#ffd54f", fillOpacity: 0.06, interactive: false }).addTo(estLayer);
   L.marker(pos, { icon: estimateIcon(est.trackDeg), zIndexOffset: 900 })
     .bindTooltip(est.arrived
-      ? `Estimated: probably landed at ${estBase.route?.destination?.iata || "the destination"}`
+      ? `Estimated: probably landed at ${esc(estBase.route?.destination?.iata || "the destination")}`
       : `Estimated position (no live data)<br>${Math.round(movedNm).toLocaleString()} nm along the predicted path since the last fix, `
         + `${fmtEta(elapsedMin)} ago, at ${Math.round(seen.gsKt)} kt<br>±${Math.round(radiusNm)} nm`,
       { direction: "top", offset: [0, -16] })
