@@ -181,16 +181,25 @@ function renderOutlook(data) {
   const m = data.method || {};
   const route = data.route?.origin && data.route?.destination
     ? `${data.route.origin.iata || data.route.origin.icao} → ${data.route.destination.iata || data.route.destination.icao}. ` : "";
-  setP("method", m.kind === "history"
-    ? `${route}Follows this flight's ${m.date} track (${m.icao24.toUpperCase()}), which passed ${m.miss_nm} nm from here. ${m.flights_found} past flights found.`
-    : `${route}No usable past track, so this is the great circle to the destination.`
-      + (data.notes?.find((n) => n.includes("OPENSKY_CLIENT_ID"))
-        ? " Past-flight history needs a free OpenSky API client (see README)." : ""));
+  const hint = data.notes?.find((n) => n.includes("OPENSKY_CLIENT_ID"))
+    ? " Past-flight history needs a free OpenSky API client (see README)."
+    : data.notes?.find((n) => n.includes("rate limit"))
+      ? " OpenSky is rate-limiting requests, so past flights weren't checked this time." : "";
+  if (m.planned) {
+    setP("method", `Not airborne or not in receiver range, so this is the whole route${m.kind === "history"
+      ? `, following this flight's most recent track (${m.date}, ${m.icao24.toUpperCase()})`
+      : " as a great circle"}. ${route}Turbulence is checked for today's conditions, timed as if it left now.${hint}`);
+  } else {
+    setP("method", m.kind === "history"
+      ? `${route}Follows this flight's ${m.date} track (${m.icao24.toUpperCase()}), which passed ${m.miss_nm} nm from here. ${m.flights_found} past flights found.`
+      : `${route}No usable past track, so this is the great circle to the destination.${hint}`);
+  }
+  setP("next-label", m.planned ? "First hour" : "Next hour");
 
   const n = data.summary.next, r = data.summary.rest;
   setBadge("next-level", n.level);
   setP("next-detail", n.segments
-    ? `${Math.round(n.nm)} nm ahead, worst ${n.max.toFixed(1)}/7` + (n.worst && n.max > 0 ? ` in ${fmtEta(n.worst.eta_min)}` : "")
+    ? `${Math.round(n.nm)} nm ${m.planned ? "after take-off" : "ahead"}, worst ${n.max.toFixed(1)}/7` + (n.worst && n.max > 0 ? ` in ${fmtEta(n.worst.eta_min)}` : "")
       + (n.worst?.advisories ? ` (${n.worst.advisories})` : "")
     : "no ground speed, can't time the path");
   setBadge("rest-level", r.level);
@@ -237,9 +246,11 @@ async function radarAhead(data) {
 }
 
 async function onFlightUpdate(flight, pos) {
-  const stale = !prediction || prediction.callsign !== query || Date.now() - prediction.at > PREDICT_REFRESH_MS;
+  if (flight.onGround) return onFlightMissing((flight.callsign || query).trim());
+  const stale = !prediction || prediction.callsign !== query || prediction.data?.method?.planned
+    || Date.now() - prediction.at > PREDICT_REFRESH_MS;
   if (prediction && !stale) return;
-  if (predicting || flight.onGround) return;
+  if (predicting) return;
   predicting = true;
   try {
     const params = new URLSearchParams({
@@ -264,6 +275,40 @@ async function onFlightUpdate(flight, pos) {
     $predict.hidden = false;
     setP("method", `Predicted path unavailable: ${e.message || e}`);
     prediction = { at: Date.now() - PREDICT_REFRESH_MS + 60000, callsign: query, data: null }; // retry in 1 min
+  } finally {
+    predicting = false;
+  }
+}
+
+// The aircraft isn't on any feed: show the planned route instead, so the page
+// still answers "is this route bumpy right now?". Fits the map to it once.
+let plannedFitFor = null;
+async function onFlightMissing(callsign) {
+  const fresh = prediction && prediction.callsign === callsign && Date.now() - prediction.at < PREDICT_REFRESH_MS;
+  if (fresh || predicting) return;
+  predicting = true;
+  try {
+    const params = new URLSearchParams({ callsign, alt: 35000 });
+    for (const k of ["origin", "dest"]) {
+      const v = pageParams.get(k);
+      if (v) params.set(k, v);
+    }
+    const res = await fetch(`/api/predict?${params}`, { cache: "no-store" });
+    const data = await res.json().catch(() => ({ ok: false, error: `server answered ${res.status}` }));
+    if (!data.ok) throw new Error([data.error, ...(data.notes || [])].filter(Boolean).join("; "));
+    const refLon = data.path?.[0]?.[1] ?? map.getCenter().lng;
+    prediction = { at: Date.now(), callsign, data, refLon };
+    drawPrediction(data, refLon);
+    renderOutlook(data);
+    radarAhead(data);
+    if (plannedFitFor !== callsign && data.path?.length > 1) {
+      plannedFitFor = callsign;
+      map.fitBounds(L.latLngBounds(unwrap(data.path, refLon)), { padding: [30, 30], maxZoom: 6 });
+    }
+  } catch (e) {
+    $predict.hidden = false;
+    setP("method", `Route outlook unavailable: ${e.message || e}`);
+    prediction = { at: Date.now() - PREDICT_REFRESH_MS + 60000, callsign, data: null };
   } finally {
     predicting = false;
   }

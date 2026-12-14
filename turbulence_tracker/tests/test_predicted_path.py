@@ -204,3 +204,41 @@ def test_lookup_route_falls_back_to_adsblol():
     r = lookup_route("KAL036", 40, -90, no_hexdb, notes)
     assert r["source"] == "adsb.lol" and r["destination"]["icao"] == "RKSI"
     assert notes == ["hexdb.io has no route for KAL036"]
+
+
+# ---------- planned outlook when the aircraft isn't visible ----------
+
+EMPTY_WX = (pd.DataFrame(columns=["lat", "lon", "alt_ft", "intensity", "obs_time"]),
+            pd.DataFrame())
+
+
+def test_predict_planned_uses_newest_past_track_whole():
+    out = predict("KAL036", None, None, 35000, 0, now=NOW, history_days=4,
+                  get_json=fake_get_json, weather=EMPTY_WX, use_cache=False)
+    assert out["ok"] and out["method"]["planned"]
+    assert out["method"]["kind"] == "history" and out["method"]["icao24"] == "71c010"  # newest
+    assert out["path"][0] == [EAST[0][0], EAST[0][1]] and out["path"][-1] == list(EAST[-1])
+    # timed from departure at the planned cruise speed
+    assert out["summary"]["next"]["nm"] == pytest.approx(480, abs=30)
+    assert out["flown"] == []
+    assert any("not visible" in n for n in out["notes"])
+
+
+class _RateLimited(Exception):
+    class response:
+        status_code = 429
+
+
+def test_predict_planned_falls_back_to_great_circle_when_rate_limited():
+    def limited(url, params=None, method="GET", body=None, timeout=30):
+        if "opensky" in url:
+            raise _RateLimited("429 Too Many Requests")
+        if url.endswith("/routeset"):
+            raise AssertionError("adsb.lol route lookup needs a position")
+        return fake_get_json(url, params, method, body, timeout)
+    out = predict("KAL036", None, None, 35000, 0, now=NOW, history_days=2,
+                  get_json=limited, weather=EMPTY_WX, use_cache=False)
+    assert out["ok"] and out["method"] == {"kind": "great_circle", "planned": True, "flights_found": 0}
+    assert out["path"][0] == pytest.approx([33.6367, -84.4281], abs=1e-3)
+    assert out["path"][-1] == pytest.approx([37.4633, 126.44], abs=1e-3)
+    assert any("rate limit" in n for n in out["notes"])

@@ -20,6 +20,14 @@ async function getJson(url, timeoutMs = 10000) {
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     const res = await fetch(url, { signal: ctrl.signal, cache: "no-store" });
+    if (res.status === 429) {
+      let after = Number(res.headers.get("Retry-After")) || 0;
+      try { after = (await res.json()).retry_after || after; } catch { /* not JSON */ }
+      const err = new Error("rate limited");
+      err.rateLimited = true;
+      err.retryAfterS = after || 300;
+      throw err;
+    }
     if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
     return await res.json();
   } finally {
@@ -80,10 +88,12 @@ function readsbProvider(name, feed, directBase) {
   };
 }
 
-// OpenSky anonymous REST API. Callsign search has no server-side filter, so
-// we pull all states and filter here; it's heavy, so it runs last.
+// OpenSky REST API. Callsign search has no server-side filter, so we pull all
+// states and filter here. That's heavy and OpenSky's allowance is small, so it
+// runs last and at most once a minute (minIntervalMs).
 const openSkyProvider = {
   name: "OpenSky",
+  minIntervalMs: 60 * 1000,
   async lookup(q) {
     const path = isHex(q) ? `api/states/all?icao24=${q.toLowerCase()}` : "api/states/all";
     const data = await getJson(await feedUrl("opensky", "https://opensky-network.org", path), 20000);
@@ -113,23 +123,43 @@ const openSkyProvider = {
 
 const FLIGHT_PROVIDERS = [
   readsbProvider("adsb.lol", "adsb.lol", "https://api.adsb.lol"),
+  // adsb.fi open data: personal, non-commercial use, 1 request/s.
+  readsbProvider("adsb.fi", "adsb.fi", "https://opendata.adsb.fi/api"),
   openSkyProvider,
 ];
 
-// Try each provider in turn; return the first hit plus any errors seen.
-async function findFlight(query, providers = FLIGHT_PROVIDERS) {
-  const errors = [];
+// Per-provider pacing: { name: { last, result, query, pausedUntil } }.
+const providerState = {};
+
+// Try each provider in turn; return the first hit plus what happened.
+// errors: real failures. paused: providers resting after a rate limit, as
+// [{name, untilMs}]. A rate-limited provider is skipped until its pause ends
+// instead of being asked again on every poll.
+async function findFlight(query, providers = FLIGHT_PROVIDERS, nowMs = Date.now()) {
+  const errors = [], paused = [];
   for (const p of providers) {
+    const st = (providerState[p.name] ||= {});
+    if (st.pausedUntil > nowMs) { paused.push({ name: p.name, untilMs: st.pausedUntil }); continue; }
+    if (p.minIntervalMs && st.query === query && nowMs - st.last < p.minIntervalMs) {
+      if (st.result) return { flight: st.result, errors, paused };
+      continue;
+    }
     try {
       const hit = await p.lookup(query);
-      if (hit) return { flight: hit, errors };
+      Object.assign(st, { last: nowMs, query, result: hit });
+      if (hit) return { flight: hit, errors, paused };
     } catch (e) {
-      errors.push(`${p.name}: ${e.message || e}`);
+      if (e.rateLimited) {
+        st.pausedUntil = nowMs + e.retryAfterS * 1000;
+        paused.push({ name: p.name, untilMs: st.pausedUntil });
+      } else {
+        errors.push(`${p.name}: ${e.message || e}`);
+      }
     }
   }
-  return { flight: null, errors, proxied: await hasProxy() };
+  return { flight: null, errors, paused, proxied: await hasProxy() };
 }
 
 if (typeof module !== "undefined") {
-  module.exports = { findFlight, fromReadsb, isHex, hasProxy, FLIGHT_PROVIDERS };
+  module.exports = { findFlight, fromReadsb, isHex, hasProxy, FLIGHT_PROVIDERS, providerState };
 }

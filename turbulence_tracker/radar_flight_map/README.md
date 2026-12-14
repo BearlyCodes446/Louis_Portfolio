@@ -22,7 +22,7 @@ radar opacity and whether the loop is animating.
 | Radar value under the aircraft | WMS `GetFeatureInfo` on the NWS layer, then on GeoMet | NWS gives dBZ; GeoMet gives a rain rate (mm/h) or snow rate (cm/h). Says "no radar coverage here" over oceans. |
 | Turbulence near cruise level | `serve.py /api/turbulence`: aviationweather.gov PIREPs (last 2 h) and G-AIRMET / SIGMET / international SIGMET areas | Only areas whose altitude band is within 4,000 ft of the aircraft's level and valid now or in the next 3 hours. Areas are coloured by severity (dashed = forecast, not yet valid); pilot reports are triangles. Reloads when the map moves and every 5 minutes. |
 | Clouds at cruise level | `serve.py /api/clouds`: Open-Meteo GFS/ICON pressure-level cloud cover | The aircraft altitude is turned into a pressure level with the ICAO standard atmosphere (FL350 is about 238 hPa) and cloud cover is interpolated between the two model levels around it, on a 1 degree grid about 8 degrees across the aircraft. White shading = more cloud. The side panel shows the value at the aircraft. Model data, not an observation. |
-| Aircraft position | adsb.lol, then OpenSky (both free, no key), through `serve.py` | Polled every 15 seconds. The first feed that sees the aircraft wins. |
+| Aircraft position | adsb.lol, then [adsb.fi](https://adsb.fi) open data, then OpenSky (all free, no key), through `serve.py` | Polled every 15 seconds; the first feed that sees the aircraft wins. OpenSky is asked at most once a minute. `serve.py` caches answers for a few seconds and, when a feed answers 429 Too Many Requests, leaves it alone until its Retry-After time (OpenSky: `X-Rate-Limit-Retry-After-Seconds`, default 5 min); the page says the feed is paused rather than showing an error. With `OPENSKY_CLIENT_ID`/`SECRET` set, the proxy also signs in to OpenSky for its larger allowance. adsb.fi data is for personal, non-commercial use. |
 | Flight trail | Built in the browser from each poll | Saved in `localStorage` per aircraft, so a reload keeps the breadcrumb. |
 | Basemap | Esri World Dark Gray canvas, with labels and state lines drawn above the radar | |
 
@@ -81,6 +81,17 @@ The prediction refreshes every 5 minutes. Past flights and tracks are cached in
 gets 400 credits a day; a 2-day departures query costs 30. With
 `OPENSKY_CLIENT_ID` / `OPENSKY_CLIENT_SECRET` set, `serve.py` uses an OAuth
 token for a bigger allowance.
+
+### When the flight isn't airborne
+
+If no feed has the aircraft (on the ground, not yet departed, or beyond the
+receivers, e.g. mid-Pacific), the page still shows a route outlook:
+`/api/predict` without `lat`/`lon` returns the whole of the flight's most
+recent past track (or the origin-to-destination great circle if there's no
+history), scored against current PIREPs and advisories and timed as if it
+departed now at 480 kt. "Next hour" becomes "First hour" (after take-off).
+The map zooms to the route once. As soon as a feed sees the aircraft again,
+the live prediction replaces it.
 
 ### Reading the path
 

@@ -431,16 +431,28 @@ function parseQuery(raw) {
   return (m ? m[1] : s).replace(/\s+/g, "").toUpperCase();
 }
 
+// Status line when no feed has the aircraft. A rate-limited feed is expected
+// now and then, so it's reported as a pause, not an error.
+function missingMessage(q, errors, paused) {
+  const parts = [`${q} isn't on the ADS-B feeds right now (on the ground, not yet departed, or out of receiver range). Showing its route outlook below.`];
+  for (const p of paused) {
+    const min = Math.max(1, Math.ceil((p.untilMs - Date.now()) / 60000));
+    parts.push(`${p.name} asked us to slow down, so it's paused for ~${min} min; the other feeds are still checked every ${FLIGHT_POLL_MS / 1000} s.`);
+  }
+  if (errors.length) parts.push(`Errors: ${errors.join("; ")}`);
+  return parts.join(" ");
+}
+
 async function poll() {
   if (!query) return;
-  const { flight, errors, proxied } = await findFlight(query);
+  const { flight, errors, paused = [], proxied } = await findFlight(query);
   if (!flight) {
     if (errors.length && !proxied) {
       setStatus("The flight feeds block direct browser requests. Start the page with `python serve.py` and open http://localhost:8000 instead.", true);
       return;
     }
-    const why = errors.length ? ` Errors: ${errors.join("; ")}` : "";
-    setStatus(`${query} isn't visible on any ADS-B feed right now (not airborne, or out of receiver range).${why}`, errors.length > 0);
+    setStatus(missingMessage(query, errors, paused), errors.length > 0 && errors.length + paused.length >= FLIGHT_PROVIDERS.length);
+    if (typeof onFlightMissing === "function") onFlightMissing(query);
     return;
   }
 
