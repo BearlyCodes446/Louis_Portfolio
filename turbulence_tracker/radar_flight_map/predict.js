@@ -382,7 +382,42 @@ async function onFlightMissing(callsign, seen) {
   return plannedOutlook(callsign);
 }
 
+// The page's own last fix is only as recent as the last time this page was
+// open. OpenSky's track for the aircraft can know a later point (e.g. its last
+// receiver contact before the ocean), so ask once per aircraft every 10 min.
+const refined = {};   // hex -> { at, fix }
+function plausibleSpeed(kt) {
+  return kt != null && kt >= 200 && kt <= 700 ? kt : null;  // two noisy points can give silly speeds
+}
+
+async function refineFix(seen) {
+  if (!seen.hex) return seen;
+  const r = refined[seen.hex];
+  if (r && Date.now() - r.at < 10 * 60 * 1000) return r.fix && r.fix.seenAt > seen.seenAt ? r.fix : seen;
+  refined[seen.hex] = { at: Date.now(), fix: null };
+  try {
+    const res = await fetch(`/proxy/opensky/api/tracks/all?icao24=${seen.hex}&time=0`, { cache: "no-store" });
+    if (!res.ok) return seen;
+    const t = await res.json();
+    const pts = (t.path || []).filter((p) => p[1] != null && p[2] != null);
+    if (pts.length < 2) return seen;
+    const b = pts[pts.length - 1];
+    const a = pts.findLast((p) => b[0] - p[0] >= 120) || pts[pts.length - 2];
+    const hours = (b[0] - a[0]) / 3600;
+    const fix = { ...seen, lat: b[1], lon: b[2], altFt: b[3] != null ? b[3] * 3.28084 : seen.altFt,
+                  gsKt: plausibleSpeed(hours > 0 ? nmBetween(a[1], a[2], b[1], b[2]) / hours : null) ?? seen.gsKt,
+                  trackDeg: b[4] ?? seen.trackDeg, onGround: !!b[5], seenAt: b[0] * 1000,
+                  source: "OpenSky track" };
+    refined[seen.hex].fix = fix;
+    return fix.seenAt > seen.seenAt ? fix : seen;
+  } catch {
+    return seen;
+  }
+}
+
 async function estimateFlight(callsign, seen) {
+  seen = await refineFix(seen);
+  if (seen.onGround) throw new Error("last OpenSky point is on the ground");
   const key = `${callsign}:${seen.seenAt}`;
   if (!estBase || estBase.key !== key) {
     if (predicting) return;
