@@ -3,8 +3,8 @@ turbulence along that predicted path for now and the next hour.
 
 How the prediction works
 ------------------------
-1. Find the flight's route (origin / destination) from hexdb.io's route
-   table (adsb.lol's as a second source), or take it from the caller.
+1. Find the flight's route (origin / destination) from adsb.lol's route
+   set, with hexdb.io's route table as the fallback, or take it from the caller.
 2. Ask OpenSky for the last few days of departures from the origin and keep
    the ones flying the same callsign. OpenSky only serves history to signed-in
    API clients (free account; set OPENSKY_CLIENT_ID / OPENSKY_CLIENT_SECRET).
@@ -25,7 +25,10 @@ it departed now at a typical cruise speed.
 
 The predicted path is then scored with risk.score_path, using live PIREPs and
 turbulence advisories (SIGMET, international SIGMET, AIRMET, G-AIRMET) from
-aviationweather.gov, with each advisory checked at the segment's ETA.
+aviationweather.gov, with each advisory checked at the segment's ETA, and
+with a weather-model turbulence index (model_wx.py: wind shear and
+convection at cruise from Open-Meteo), which is what covers regions without
+pilot reports or domestic advisories, such as Asia and the oceans.
 
 Network access is isolated in small functions taking a `get_json` callable,
 so the logic is testable offline with saved responses.
@@ -147,14 +150,18 @@ def lookup_route_hexdb(callsign: str, get_json: GetJson = http_get_json):
 
 
 def lookup_route_adsblol(callsign: str, lat: float, lon: float, get_json: GetJson = http_get_json):
-    """Route from adsb.lol's routeset (POST). Empty for many long-haul flights."""
+    """Route from adsb.lol's routeset (POST). Empty for many long-haul flights.
+
+    adsb.lol checks the route against the position it is given and flags
+    implausible ones; those are skipped.
+    """
     body = {"planes": [{"callsign": callsign.upper(), "lat": lat, "lng": lon}]}
     data = get_json(ADSBLOL_ROUTESET, method="POST", body=body)
     if not data:
         return None
     rec = data[0] if isinstance(data, list) else data
     airports = rec.get("_airports") or []
-    if len(airports) < 2:
+    if len(airports) < 2 or rec.get("plausible") in (False, 0):
         return None
 
     def ap(a):
@@ -164,26 +171,52 @@ def lookup_route_adsblol(callsign: str, lat: float, lon: float, get_json: GetJso
     return {"origin": ap(airports[0]), "destination": ap(airports[-1]), "source": "adsb.lol"}
 
 
+def _codes(route):
+    return f"{route['origin']['icao']}-{route['destination']['icao']}"
+
+
 def lookup_route(callsign: str, lat: float, lon: float, get_json: GetJson = http_get_json,
                  notes: Optional[list] = None):
-    """Origin and destination for a callsign: hexdb.io first, then adsb.lol.
+    """Origin and destination for a callsign.
+
+    adsb.lol's routeset is preferred: it is crowd-maintained and current
+    (hexdb.io still has KAL479 as Incheon-Hanoi from 2018; it now flies to
+    Ho Chi Minh City). adsb.lol needs a position to check the route against,
+    so without a live one the hexdb.io origin is used as the probe. hexdb.io
+    is the fallback (adsb.lol has no route for some long-haul flights, e.g.
+    KAL036).
 
     Returns {"origin": {icao, iata, name, lat, lon}, "destination": {...}, "source"} or None.
     """
-    sources = [("hexdb.io", lambda: lookup_route_hexdb(callsign, get_json))]
-    if lat is not None and lon is not None:  # adsb.lol's lookup needs a position
-        sources.append(("adsb.lol", lambda: lookup_route_adsblol(callsign, lat, lon, get_json)))
-    for name, fn in sources:
+    def note(msg):
+        if notes is not None:
+            notes.append(msg)
+
+    hexdb = None
+    try:
+        hexdb = lookup_route_hexdb(callsign, get_json)
+        if not hexdb:
+            note(f"hexdb.io has no route for {callsign}")
+    except Exception as e:
+        note(f"hexdb.io route lookup failed: {type(e).__name__}")
+
+    if lat is None or lon is None:
+        lat, lon = ((hexdb["origin"]["lat"], hexdb["origin"]["lon"]) if hexdb else (None, None))
+    lol = None
+    if lat is not None and lon is not None:
         try:
-            r = fn()
-            if r:
-                return r
-            if notes is not None:
-                notes.append(f"{name} has no route for {callsign}")
+            lol = lookup_route_adsblol(callsign, lat, lon, get_json)
+            if not lol:
+                note(f"adsb.lol has no route for {callsign}")
         except Exception as e:
-            if notes is not None:
-                notes.append(f"{name} route lookup failed: {type(e).__name__}")
-    return None
+            note(f"adsb.lol route lookup failed: {type(e).__name__}")
+
+    if lol:
+        if hexdb and _codes(hexdb) != _codes(lol):
+            note(f"hexdb.io's route for {callsign} ({_codes(hexdb)}) is out of date; "
+                 f"using adsb.lol's {_codes(lol)}")
+        return lol
+    return hexdb
 
 
 def live_track(icao24: str, get_json: GetJson = http_get_json) -> pd.DataFrame:
@@ -308,18 +341,27 @@ def _bbox(lats, lons, pad=2.0):
 
 
 def fetch_weather(lats, lons, cruise_ft, get_json: GetJson = http_get_json):
-    """Live PIREPs near the path and all current turbulence advisories."""
+    """Live PIREPs near the path and current turbulence / thunderstorm advisories.
+
+    PIREPs and the US domestic advisories are only requested when the path
+    comes near North America; elsewhere (e.g. Seoul to Ho Chi Minh City)
+    there are essentially no PIREPs and those products don't apply, and the
+    international SIGMETs plus the weather model (model_wx.py) cover it.
+    """
     from . import fetch as awc
     from .parse import parse_pireps
 
-    lat0, lon0, lat1, lon1 = _bbox(lats, lons)
-    # The API returns at most 400 reports, so narrow to turbulence reports
-    # (light or worse) within +-3000 ft of cruise.
-    raw = get_json(f"{awc.BASE_URL}/pirep", params={
-        "format": "json", "age": 2, "bbox": f"{lat0:.1f},{lon0:.1f},{lat1:.1f},{lon1:.1f}",
-        "level": int(round(cruise_ft / 100)), "inten": "lgt"})
+    bbox = _bbox(lats, lons)
+    lat0, lon0, lat1, lon1 = bbox
+    raw = []
+    if awc.touches_north_america(bbox):
+        # The API returns at most 400 reports, so narrow to turbulence reports
+        # (light or worse) within +-3000 ft of cruise.
+        raw = get_json(f"{awc.BASE_URL}/pirep", params={
+            "format": "json", "age": 2, "bbox": f"{lat0:.1f},{lon0:.1f},{lat1:.1f},{lon1:.1f}",
+            "level": int(round(cruise_ft / 100)), "inten": "lgt"})
     pireps = parse_pireps(raw or [])
-    advisories = awc.fetch_advisories(level_ft=cruise_ft)
+    advisories = awc.fetch_advisories(level_ft=cruise_ft, bbox=bbox, thunderstorms=True)
     return pireps, advisories
 
 
@@ -434,31 +476,38 @@ def _score_and_pack(callsign, route, method, plats, plons, flown, tracks, histor
     if weather is None:
         weather = fetch_weather(plats, plons, alt_ft, get_json)
     pireps, advisories = weather
+
+    # Weather-model turbulence index (wind shear / convection) and clouds at
+    # cruise along the path, at each segment's ETA. Model data is global, so
+    # this is what carries the outlook where there are no pilot reports
+    # (most of Asia and the oceans). One Open-Meteo call per 100 samples.
+    def model(mid_lats, mid_lons, etas):
+        from .model_wx import segment_model
+        try:
+            return segment_model(list(mid_lats), list(mid_lons), list(etas), alt_ft,
+                                 now=now, every=max(4, len(mid_lats) // 90 + 1),
+                                 get_json=get_json)
+        except Exception as e:
+            notes.append(f"weather model along path unavailable: {type(e).__name__}")
+            raise
+
     seg, summary = score_path(plats, plons, alt_ft, pireps, advisories, now=now,
                               speed_kt=gs_kt, horizon_min=horizon_min,
-                              params=ScoringParams())
+                              params=ScoringParams(), model=model)
 
-    # Clouds at cruise level along the path, at each sample's ETA (model data,
-    # so this works over oceans where there's no radar).
-    seg_cloud = [None] * len(seg)
-    try:
-        from .clouds import cloud_cover_at
-        eta = seg["eta_min"].to_numpy()
-        idx = [i for i in range(len(seg)) if i % 4 == 0 and (np.isnan(eta[i]) or eta[i] <= 360)]
-        if idx:
-            times = [now + pd.Timedelta(minutes=0 if np.isnan(eta[i]) else float(eta[i])) for i in idx]
-            cc = cloud_cover_at(seg["mid_lat"].to_numpy()[idx], seg["mid_lon"].to_numpy()[idx],
-                                alt_ft, times=times, now=now, get_json=get_json)
-            vals = cc["cloud_pct"].to_numpy(dtype=float)
-            for k, i in enumerate(idx):
-                for j in range(i, min(i + 4, len(seg))):
-                    seg_cloud[j] = None if np.isnan(vals[k]) else round(float(vals[k]))
-    except Exception as e:
-        notes.append(f"clouds along path unavailable: {type(e).__name__}")
+    def num(row, col, nd=0):
+        v = getattr(row, col, None)
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            return None
+        return None if not np.isfinite(v) else round(v, nd) if nd else int(round(v))
 
     hit = set()
     for labels in seg["advisories"]:
         hit.update(x for x in labels.split(", ") if x)
+    if (seg["model_score"] > 0).any():
+        hit.add("weather model")
 
     return {
         "ok": True,
@@ -480,8 +529,12 @@ def _score_and_pack(callsign, route, method, plats, plons, flown, tracks, histor
                       "pirep_score": round(float(r.pirep_score), 2),
                       "advisory_score": round(float(r.advisory_score), 2),
                       "advisories": r.advisories,
-                      "cloud_pct": seg_cloud[k]}
-                     for k, r in enumerate(seg.itertuples())],
+                      "model_score": round(float(r.model_score), 2),
+                      "model": r.model,
+                      "vws": num(r, "vws", 1),
+                      "cape": num(r, "cape"),
+                      "cloud_pct": num(r, "cloud_pct")}
+                     for r in seg.itertuples()],
         "summary": summary,
         "advisories_on_path": sorted(hit),
         "inputs": {"pireps": int(len(pireps)), "advisories": int(len(advisories))},

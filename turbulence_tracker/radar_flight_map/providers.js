@@ -17,6 +17,41 @@ function esc(v) {
   return String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
+// Radar coverage boxes [south, west, north, east]. Regional sources are only
+// queried (and their tiles only drawn) inside these, so a flight over Asia
+// doesn't spend requests on US / Canadian servers that have nothing there.
+const REGIONS = {
+  us: [20, -130, 55, -60],          // NWS / NCEP MRMS CONUS mosaic
+  canada: [41, -142, 84, -50],      // ECCC GeoMet radar composite
+  northAmerica: [15, -170, 75, -50],
+};
+
+function wrapLon(lon) {
+  return ((((lon + 180) % 360) + 360) % 360) - 180;
+}
+
+function inRegion(lat, lon, box) {
+  const [s, w, n, e] = box;
+  const x = wrapLon(lon);
+  return lat >= s && lat <= n && x >= w && x <= e;
+}
+
+// Does a map view (south, west, north, east; west/east may run past +-180)
+// overlap a region box?
+function viewTouches(view, box) {
+  const [s, w, n, e] = view;
+  if (n < box[0] || s > box[2]) return false;
+  if (e - w >= 360) return true;
+  return [-360, 0, 360].some((k) => !(e + k < box[1] || w + k > box[3]));
+}
+
+// ...and is it entirely inside the box?
+function viewInside(view, box) {
+  const [s, w, n, e] = view;
+  if (s < box[0] || n > box[2] || e - w >= 360) return false;
+  return [-360, 0, 360].some((k) => w + k >= box[1] && e + k <= box[3]);
+}
+
 function isHex(q) {
   return HEX_RE.test(q);
 }
@@ -167,5 +202,6 @@ async function findFlight(query, providers = FLIGHT_PROVIDERS, nowMs = Date.now(
 }
 
 if (typeof module !== "undefined") {
-  module.exports = { findFlight, fromReadsb, isHex, hasProxy, esc, FLIGHT_PROVIDERS, providerState };
+  module.exports = { findFlight, fromReadsb, isHex, hasProxy, esc, FLIGHT_PROVIDERS, providerState,
+                     REGIONS, inRegion, viewTouches, viewInside, wrapLon };
 }

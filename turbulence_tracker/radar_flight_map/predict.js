@@ -81,7 +81,10 @@ function segmentCard(s) {
     `ETA ${s.eta_min != null ? "+" + fmtEta(s.eta_min) : "unknown"}`,
     s.advisories ? `Advisory: ${esc(s.advisories)}` : null,
     s.pirep_score > 0 ? `Pilot reports nearby: ${s.pirep_score.toFixed(1)}` : null,
+    s.model_score > 0 ? `Weather model: ${esc(s.model)} (${s.model_score.toFixed(1)})` : null,
     s.cloud_pct != null ? `Cloud at cruise: ${Math.round(s.cloud_pct)}%` : null,
+    s.vws != null ? `<span class="muted">Wind shear ${s.vws.toFixed(1)} kt/1000 ft`
+      + `${s.cape != null ? `, CAPE ${s.cape} J/kg` : ""}</span>` : null,
   ];
   return rows.filter(Boolean).join("<br>");
 }
@@ -230,15 +233,16 @@ function renderOutlook(data) {
   setBadge("next-level", n.level);
   setP("next-detail", n.segments
     ? `${Math.round(n.nm)} nm ${m.planned ? "after take-off" : "ahead"}, worst ${n.max.toFixed(1)}/7` + (n.worst && n.max > 0 ? ` in ${fmtEta(n.worst.eta_min)}` : "")
-      + (n.worst?.advisories ? ` (${n.worst.advisories})` : "")
+      + (n.worst?.advisories || n.worst?.model ? ` (${n.worst.advisories || n.worst.model})` : "")
     : "no ground speed, can't time the path");
   setBadge("rest-level", r.level);
   setP("rest-detail", r.segments
     ? `${Math.round(r.nm)} nm, worst-5% avg ${r.es.toFixed(1)}/7, ${(100 * (r.share_moderate_plus || 0)).toFixed(0)}% moderate+`
     : "-");
   const adv = data.advisories_on_path || [];
-  setP("advisories", adv.length ? `Advisories on path: ${adv.join(", ")}` :
-    `No turbulence advisories on the path (${data.inputs.advisories} active, ${data.inputs.pireps} PIREPs checked).`);
+  setP("advisories", adv.length ? `On path: ${adv.join(", ")}` :
+    `No advisories or model turbulence on the path (${data.inputs.advisories} advisories active`
+    + `${data.inputs.pireps ? `, ${data.inputs.pireps} PIREPs` : ""} checked).`);
   setP("age", `· ${new Date(data.generated).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`);
 }
 
@@ -249,7 +253,22 @@ async function radarAhead(data) {
   if (!soon.length) return setP("radar-ahead", "-");
   const step = Math.max(1, Math.ceil(soon.length / RADAR_AHEAD_SAMPLES));
   const picks = soon.filter((_, i) => i % step === 0);
-  const vals = await Promise.all(picks.map(async (s) => {
+  const at = (s, box) => inRegion(s.start[0], s.start[1], box);
+  const usPicks = picks.filter((s) => at(s, REGIONS.us));
+  const caPicks = picks.filter((s) => at(s, REGIONS.canada));
+
+  if (!usPicks.length && !caPicks.length) {
+    // No point radar outside North America: summarise the weather model
+    // along the same stretch instead (cloud at cruise, convection).
+    const clouds = soon.map((s) => s.cloud_pct).filter((x) => x != null);
+    const capes = soon.map((s) => s.cape).filter((x) => x != null);
+    if (!clouds.length) return setP("radar-ahead", "no radar readout here (US/Canada only)");
+    const cMax = Math.max(...clouds), capeMax = capes.length ? Math.max(...capes) : 0;
+    return setP("radar-ahead", `model: up to ${Math.round(cMax)}% cloud at cruise`
+      + (capeMax >= 500 ? `, storm energy ${capeMax} J/kg` : ""));
+  }
+
+  const vals = await Promise.all(usPicks.map(async (s) => {
     try {
       return { s, v: await radarValueAt(s.start[0], s.start[1]) };
     } catch {
@@ -259,7 +278,7 @@ async function radarAhead(data) {
   const ok = vals.filter((x) => x.v !== undefined);
   if (!ok.length || ok.every((x) => x.v == null)) {
     // Outside NWS coverage: try Canadian radar along the same points.
-    const ca = await Promise.all(picks.map(async (s) => {
+    const ca = await Promise.all(caPicks.map(async (s) => {
       try { return { s, c: await canadaRadarAt(s.start[0], s.start[1]) }; } catch { return { s, c: undefined }; }
     }));
     const hits = ca.filter((x) => x.c);

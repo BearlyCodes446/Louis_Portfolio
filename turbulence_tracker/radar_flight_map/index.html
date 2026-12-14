@@ -103,8 +103,10 @@
     <details class="p-sec" data-key="sources">
       <summary>Data sources</summary>
       <p class="note muted">
-        Radar: NWS/NCEP MRMS base reflectivity (US) and ECCC GeoMet precipitation radar (Canada).
-        Turbulence: aviationweather.gov PIREPs, G-AIRMETs and SIGMETs. Clouds: Open-Meteo model cloud cover at flight level.
+        Radar: NWS/NCEP MRMS base reflectivity (US), ECCC GeoMet precipitation radar (Canada),
+        <a href="https://www.rainviewer.com/" target="_blank" rel="noopener">RainViewer</a> elsewhere; each only loads where the map needs it.
+        Turbulence: aviationweather.gov international SIGMETs (turbulence + thunderstorms) worldwide, plus PIREPs, G-AIRMETs and US SIGMETs near North America;
+        Open-Meteo model wind shear and convection at flight level everywhere. Clouds: Open-Meteo model cloud cover at flight level.
         Flights: community ADS-B feeds (adsb.lol, <a href="https://adsb.fi" target="_blank" rel="noopener">adsb.fi</a>, OpenSky), via serve.py.
         Not for navigation.
       </p>

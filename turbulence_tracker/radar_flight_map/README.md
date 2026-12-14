@@ -19,8 +19,10 @@ radar opacity and whether the loop is animating.
 | --- | --- | --- |
 | Radar (US) | NWS/NCEP GeoServer WMS, layer `conus_bref_qcd` (MRMS quality-controlled base reflectivity), the same national layer radar.weather.gov draws | CONUS only. Refreshed every 2 minutes. Animates the last 10 frames when "Animate radar loop" is on; new frames are loaded off-screen and swapped in only once they've drawn, so the radar never blanks during a refresh. |
 | Radar (Canada) | Environment Canada GeoMet WMS, layers `RADAR_1KM_RRAI` (rain) and `RADAR_1KM_RSNO` (snow) | Fills the gap once a flight leaves the US. Shares the opacity slider. |
-| Radar value under the aircraft | WMS `GetFeatureInfo` on the NWS layer, then on GeoMet | NWS gives dBZ; GeoMet gives a rain rate (mm/h) or snow rate (cm/h). Says "no radar coverage here" over oceans. |
-| Turbulence near cruise level | `serve.py /api/turbulence`: aviationweather.gov PIREPs (last 2 h) and G-AIRMET / SIGMET / international SIGMET areas | Only areas whose altitude band is within 4,000 ft of the aircraft's level and valid now or in the next 3 hours. Areas are coloured by severity (dashed = forecast, not yet valid); pilot reports are triangles. Reloads when the map moves and every 5 minutes. |
+| Radar (rest of the world) | [RainViewer](https://www.rainviewer.com/api.html) global composite, latest frame | Shown when the view reaches outside North America (e.g. KAL479 Seoul to Ho Chi Minh City). Free for personal use with limits (no loop, native tiles to zoom 7, 100 requests per minute per IP), so it is refreshed every 10 minutes. |
+| Which radar loads | `REGIONS` in `providers.js` | Each regional source is only added, animated and queried while the map view overlaps its coverage box, so a flight over Asia makes no requests to the NWS or Canadian servers (and vice versa for RainViewer). |
+| Radar value under the aircraft | WMS `GetFeatureInfo` on the NWS layer, then on GeoMet | NWS gives dBZ; GeoMet gives a rain rate (mm/h) or snow rate (cm/h). Outside North America there's no point readout; "Radar ahead" then summarises the weather model along the next hour instead. |
+| Turbulence near cruise level | `serve.py /api/turbulence`: international SIGMET areas for turbulence and thunderstorms (worldwide), plus aviationweather.gov PIREPs (last 2 h) and US G-AIRMET / SIGMET areas when the view touches North America | Only areas whose altitude band is within 4,000 ft of the aircraft's level and valid now or in the next 3 hours. Areas are coloured by severity (dashed = forecast, not yet valid); pilot reports are triangles. Reloads when the map moves and every 5 minutes. |
 | Clouds at cruise level | `serve.py /api/clouds`: Open-Meteo GFS/ICON pressure-level cloud cover | The aircraft altitude is turned into a pressure level with the ICAO standard atmosphere (FL350 is about 238 hPa) and cloud cover is interpolated between the two model levels around it, on a 1 degree grid about 8 degrees across the aircraft. White shading = more cloud. The side panel shows the value at the aircraft. Model data, not an observation. |
 | Aircraft position | adsb.lol, then [adsb.fi](https://adsb.fi) open data, then OpenSky (all free, no key), through `serve.py` | Polled every 15 seconds; the first feed that sees the aircraft wins. OpenSky is asked at most once a minute. `serve.py` caches answers for a few seconds and, when a feed answers 429 Too Many Requests, leaves it alone until its Retry-After time (OpenSky: `X-Rate-Limit-Retry-After-Seconds`, default 5 min); the page says the feed is paused rather than showing an error. With `OPENSKY_CLIENT_ID`/`SECRET` set, the proxy also signs in to OpenSky for its larger allowance. adsb.fi data is for personal, non-commercial use. |
 | Flight trail | Built in the browser from each poll | Saved in `localStorage` per aircraft, so a reload keeps the breadcrumb. |
@@ -38,8 +40,10 @@ used to read the callsign.
 Once the aircraft is found, the page asks `serve.py` for `/api/predict`, which
 runs `turbulence_tracker/predicted_path.py`:
 
-1. **Route.** It gets the origin and destination from hexdb.io's route table (KAL036: KATL-RKSI),
-   with adsb.lol's route database as a second source. adsb.lol has no entry for KAL036.
+1. **Route.** It gets the origin and destination from adsb.lol's crowd-maintained route
+   database (KAL479: RKSI-VVTS), with hexdb.io's route table as the fallback (KAL036:
+   KATL-RKSI; adsb.lol has no entry for it). hexdb.io can be years old: it still has
+   KAL479 going to Hanoi, so when the two disagree adsb.lol wins and the page says so.
    You can override this with `&origin=KATL&dest=RKSI` in the page URL.
 2. **History.** It gets the last 6 days of OpenSky departures from the origin, keeps those
    flying the same callsign (a different tail most days), and downloads each one's track.
@@ -163,12 +167,18 @@ as GitHub Pages), but the aircraft won't show there without the proxy.
 - The predicted path is "where this flight went on a recent day", not the filed
   flight plan. Over the Pacific, track systems and winds can move the route by
   hundreds of miles from day to day.
-- No-advisory/no-PIREP means "nothing reported", not "smooth". Over oceans there
-  are few PIREPs and only international SIGMETs.
+- No-advisory/no-PIREP means "nothing reported", not "smooth". Over oceans and
+  most of Asia there are almost no PIREPs and only international SIGMETs, so
+  the outlook also scores a weather-model index at cruise (Open-Meteo):
+  vertical wind shear for clear-air turbulence (onset 3 kt/1000 ft, +1 point
+  per 2 kt/1000 ft, capped at 3.5 "moderate-severe") and CAPE with cloud at
+  cruise for convection (capped at 2.5). A segment's score is the worst of
+  reports, advisories and model. Model grids smooth out real shear peaks, so
+  treat it as a screening index, not a forecast of the ride.
 
-- Radar covers the US and Canada. Over the Pacific or Asia the aircraft still
-  shows, but there's no radar under it; the cloud layer still works there
-  because it's a global model.
+- Detailed radar (with a loop and a value under the aircraft) covers the US and
+  Canada. Elsewhere it's RainViewer's coarser global picture; the cloud layer
+  and the model turbulence index work everywhere because they're global models.
 - Reflectivity is precipitation, not turbulence. Clear-air turbulence won't
   show on radar, and an aircraft at cruise is often above the echo tops.
 - A flight only shows while it's airborne and in range of a volunteer ADS-B

@@ -70,7 +70,7 @@ function radarLayer(time) {
 }
 
 let radarOpacity = startOpacity;
-let liveRadar = radarLayer(null).addTo(map);
+let liveRadar = radarLayer(null);   // added by updateRadarRegions() when the US is in view
 liveRadar.setOpacity(radarOpacity);
 let frames = []; // [{time, layer}]
 let frameIdx = 0;
@@ -147,6 +147,7 @@ function stopAnimation() {
 }
 
 async function startAnimation() {
+  if (!usInView) return;
   const gen = ++animGen;
   let times;
   try {
@@ -175,6 +176,11 @@ async function startAnimation() {
   stepAnimation(gen);
 }
 
+function viewBox() {
+  const b = map.getBounds();
+  return [b.getSouth(), b.getWest(), b.getNorth(), b.getEast()];
+}
+
 // Environment Canada radar (rain + snow rate) for where the NWS mosaic ends.
 // The plane leaves NWS coverage at the border; without this the map goes blank.
 const CANADA_WMS = "https://geo.weather.gc.ca/geomet";
@@ -184,25 +190,98 @@ const canadaRadar = L.tileLayer.wms(CANADA_WMS, {
   format: "image/png",
   transparent: true,
   opacity: radarOpacity,
+  bounds: [[REGIONS.canada[0], REGIONS.canada[1]], [REGIONS.canada[2], REGIONS.canada[3]]],
   attribution: 'Canada radar: <a href="https://eccc-msc.github.io/open-data/">ECCC MSC GeoMet</a>',
-}).addTo(map);
+});
+
+// RainViewer global radar composite for everywhere else (Asia, Europe,
+// Australia...). Free for personal / educational use: past frames only,
+// one colour scheme, native tiles up to zoom 7, 100 requests per minute per
+// IP, so it only loads outside North America, latest frame only, refreshed
+// every 10 minutes. https://www.rainviewer.com/api.html
+const RAINVIEWER_JSON = "https://api.rainviewer.com/public/weather-maps.json";
+const RAINVIEWER_REFRESH_MS = 600000;
+let globalRadar = null;
+let globalRadarTime = null;
+
+async function loadGlobalRadar() {
+  const data = await getJson(RAINVIEWER_JSON, 8000);
+  const past = data.radar?.past || [];
+  const last = past[past.length - 1];
+  if (!last || !data.host) throw new Error("no RainViewer frames");
+  const url = `${data.host}${last.path}/256/{z}/{x}/{y}/2/1_1.png`;
+  globalRadarTime = last.time * 1000;
+  if (globalRadar) {
+    globalRadar.setUrl(url);
+  } else {
+    globalRadar = L.tileLayer(url, {
+      opacity: radarOpacity, maxNativeZoom: 7, maxZoom: 16, updateWhenIdle: true, keepBuffer: 1,
+      attribution: 'Global radar: <a href="https://www.rainviewer.com/" target="_blank" rel="noopener">RainViewer</a>',
+    });
+  }
+  return globalRadar;
+}
+
+// Which radar sources does the current view need? Regional layers come and go
+// as the map moves, so their servers are only asked for tiles they can serve.
+let usInView = false;
+let globalWanted = false;
+function updateRadarRegions() {
+  const v = viewBox();
+  const wantUs = viewTouches(v, REGIONS.us);
+  const wantCa = viewTouches(v, REGIONS.canada);
+  globalWanted = !viewInside(v, REGIONS.northAmerica);
+  if (wantUs !== usInView) {
+    usInView = wantUs;
+    if (wantUs) {
+      liveRadar.addTo(map);
+      if ($animate.checked) startAnimation();
+    } else {
+      stopAnimation();
+      map.removeLayer(liveRadar);
+    }
+  }
+  if (wantCa && !map.hasLayer(canadaRadar)) canadaRadar.addTo(map);
+  if (!wantCa && map.hasLayer(canadaRadar)) map.removeLayer(canadaRadar);
+  if (globalWanted && !(globalRadar && map.hasLayer(globalRadar))) {
+    (globalRadar ? Promise.resolve(globalRadar) : loadGlobalRadar())
+      .then((l) => { if (globalWanted && !map.hasLayer(l)) l.addTo(map); })
+      .catch((e) => console.warn("global radar", e));
+  }
+  if (!globalWanted && globalRadar && map.hasLayer(globalRadar)) map.removeLayer(globalRadar);
+  $animate.disabled = !usInView;
+  if (!usInView) {
+    $frameTime.textContent = globalWanted && globalRadarTime
+      ? new Date(globalRadarTime).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "latest";
+  }
+}
+map.on("moveend", updateRadarRegions);
+// With ?flight=, the map jumps to the flight or its route within a second or
+// two; wait for that instead of loading radar for the default (US) view first.
+if (pageParams.get("flight") && !pageParams.get("settings")) setTimeout(updateRadarRegions, 6000);
+else updateRadarRegions();
 
 function refreshRadar() {
-  canadaRadar.setParams({ _t: Math.floor(Date.now() / RADAR_REFRESH_MS) });
   // Cache-bust so the browser pulls the newest mosaic frame, then rebuild the loop.
-  liveRadar.setParams({ _t: Math.floor(Date.now() / RADAR_REFRESH_MS) });
-  if ($animate.checked) startAnimation();
+  if (map.hasLayer(canadaRadar)) canadaRadar.setParams({ _t: Math.floor(Date.now() / RADAR_REFRESH_MS) });
+  if (usInView) {
+    liveRadar.setParams({ _t: Math.floor(Date.now() / RADAR_REFRESH_MS) });
+    if ($animate.checked) startAnimation();
+  }
 }
 setInterval(refreshRadar, RADAR_REFRESH_MS);
+setInterval(() => {
+  if (globalWanted) loadGlobalRadar().then(updateRadarRegions).catch((e) => console.warn("global radar", e));
+}, RAINVIEWER_REFRESH_MS);
 
 $animate.addEventListener("change", () => ($animate.checked ? startAnimation() : stopAnimation()));
-if ($animate.checked) startAnimation();
 
 document.getElementById("opacity").addEventListener("input", (e) => {
   radarOpacity = parseFloat(e.target.value);
   if (frames.length) showFrame((frameIdx + frames.length - 1) % frames.length);
   else liveRadar.setOpacity(radarOpacity);
   canadaRadar.setOpacity(radarOpacity);
+  if (globalRadar) globalRadar.setOpacity(radarOpacity);
 });
 
 // ---------- aircraft marker + trail ----------
@@ -448,18 +527,26 @@ async function canadaRadarAt(lat, lon) {
   return best;
 }
 
-// One readout for any point: NWS dBZ in the US, ECCC rate in Canada.
+// One readout for any point: NWS dBZ in the US, ECCC rate in Canada. Each
+// server is only asked about points inside its coverage. Elsewhere the map
+// shows RainViewer's picture, which has no point readout.
 async function describeRadarAt(lat, lon) {
-  try {
-    const v = await radarValueAt(lat, lon);
-    if (v != null) return describeDbz(v);
-  } catch { /* fall through to Canada */ }
-  try {
-    const c = await canadaRadarAt(lat, lon);
-    if (c) return `${c.kind} ${c.value} ${c.unit}${c.label ? ` (${c.label.toLowerCase()})` : ""}`;
-    if (c === null) return "no echo";
-  } catch { /* ignore */ }
-  return lat > 24 && lat < 50 && lon > -125 && lon < -66 ? "no echo" : "no radar coverage here";
+  const us = inRegion(lat, lon, REGIONS.us);
+  if (us) {
+    try {
+      const v = await radarValueAt(lat, lon);
+      if (v != null) return describeDbz(v);
+    } catch { /* fall through to Canada */ }
+  }
+  if (inRegion(lat, lon, REGIONS.canada)) {
+    try {
+      const c = await canadaRadarAt(lat, lon);
+      if (c) return `${c.kind} ${c.value} ${c.unit}${c.label ? ` (${c.label.toLowerCase()})` : ""}`;
+      if (c === null) return "no echo";
+    } catch { /* ignore */ }
+  }
+  if (us) return "no echo";
+  return inRegion(lat, lon, REGIONS.northAmerica) ? "no radar coverage here" : "radar readout: US/Canada only";
 }
 
 // Draw the panel legend from the same table so it matches the map.

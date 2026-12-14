@@ -206,6 +206,46 @@ def test_lookup_route_falls_back_to_adsblol():
     assert notes == ["hexdb.io has no route for KAL036"]
 
 
+# Live answers on 2026-12-14: hexdb.io still has KAL479 to Hanoi (2018),
+# adsb.lol has the current Incheon - Ho Chi Minh City route.
+KAL479_AIRPORTS = {
+    "RKSI": HEXDB_AIRPORTS["RKSI"],
+    "VVNB": {"icao": "VVNB", "iata": "HAN", "airport": "Noi Bai International Airport",
+             "latitude": 21.2212, "longitude": 105.807},
+}
+
+
+def kal479_get_json(url, params=None, method="GET", body=None, timeout=30, plausible=True):
+    if url.endswith("/route/icao/KAL479"):
+        return {"flight": "KAL479", "route": "RKSI-VVNB", "updatetime": 1542175338}
+    if "/airport/icao/" in url:
+        return KAL479_AIRPORTS.get(url.rsplit("/", 1)[1])
+    if url.endswith("/routeset"):
+        return [{"callsign": "KAL479", "airport_codes": "RKSI-VVTS", "plausible": plausible,
+                 "_airports": [
+                     {"icao": "RKSI", "iata": "ICN", "name": "Incheon", "lat": 37.4691, "lon": 126.451},
+                     {"icao": "VVTS", "iata": "SGN", "name": "Tan Son Nhat", "lat": 10.8188,
+                      "lon": 106.652}]}]
+    raise AssertionError(url)
+
+
+def test_lookup_route_prefers_adsblol_over_stale_hexdb():
+    from turbulence_tracker.predicted_path import lookup_route
+    notes = []
+    r = lookup_route("KAL479", None, None, kal479_get_json, notes)  # probe at hexdb origin
+    assert r["source"] == "adsb.lol" and r["destination"]["icao"] == "VVTS"
+    assert any("RKSI-VVNB" in n and "out of date" in n for n in notes)
+
+
+def test_lookup_route_skips_implausible_adsblol_route():
+    from turbulence_tracker.predicted_path import lookup_route
+
+    def implausible(url, params=None, method="GET", body=None, timeout=30):
+        return kal479_get_json(url, params, method, body, timeout, plausible=False)
+    r = lookup_route("KAL479", 30.0, 122.0, implausible, [])
+    assert r["source"] == "hexdb.io" and r["destination"]["icao"] == "VVNB"
+
+
 # ---------- planned outlook when the aircraft isn't visible ----------
 
 EMPTY_WX = (pd.DataFrame(columns=["lat", "lon", "alt_ft", "intensity", "obs_time"]),
@@ -234,7 +274,8 @@ def test_predict_planned_falls_back_to_great_circle_when_rate_limited():
         if "opensky" in url:
             raise _RateLimited("429 Too Many Requests")
         if url.endswith("/routeset"):
-            raise AssertionError("adsb.lol route lookup needs a position")
+            # without a live position, adsb.lol is probed at hexdb's origin
+            assert body["planes"][0]["lat"] == pytest.approx(33.6367)
         return fake_get_json(url, params, method, body, timeout)
     out = predict("KAL036", None, None, 35000, 0, now=NOW, history_days=2,
                   get_json=limited, weather=EMPTY_WX, use_cache=False)

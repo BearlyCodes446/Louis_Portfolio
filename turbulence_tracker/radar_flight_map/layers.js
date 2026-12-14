@@ -60,7 +60,10 @@ function drawTurbulence(data) {
       color: col, weight: 2, opacity: 0.9, fillColor: col,
       fillOpacity: a.current ? 0.18 : 0.07, dashArray: a.current ? null : "6 6",
     }).bindTooltip(
-      `<b>${esc(a.source)} ${esc(a.severity)} turbulence</b><br>${fl(a.base_ft)} to ${fl(a.top_ft)}`
+      (a.hazard === "TS"
+        ? `<b>${esc(a.source)} thunderstorms</b> <span class="muted">${esc(a.issuer || "")}</span>`
+        : `<b>${esc(a.source)} ${esc(a.severity)} turbulence</b> <span class="muted">${esc(a.issuer || "")}</span>`)
+      + `<br>${a.base_ft == null ? "SFC" : fl(a.base_ft)} to ${fl(a.top_ft)}`
       + `<br>valid ${fmtTime(a.valid_from)} to ${fmtTime(a.valid_to)}${a.current ? "" : " (forecast)"}`,
       { sticky: true },
     ).addTo(turbLayer);
