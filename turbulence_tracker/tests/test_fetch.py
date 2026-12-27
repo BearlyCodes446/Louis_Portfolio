@@ -2,7 +2,6 @@
 
 import json
 
-import pandas as pd
 import pytest
 
 from turbulence_tracker import fetch

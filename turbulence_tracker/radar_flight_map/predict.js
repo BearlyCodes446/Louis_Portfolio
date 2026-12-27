@@ -79,9 +79,12 @@ function segmentCard(s) {
   const rows = [
     `<b>${scoreWord(s.score)}</b> <span class="muted">score ${s.score.toFixed(1)} / 7</span>`,
     `ETA ${s.eta_min != null ? "+" + fmtEta(s.eta_min) : "unknown"}`,
-    s.advisories ? `Advisory: ${s.advisories}` : null,
+    s.advisories ? `Advisory: ${esc(s.advisories)}` : null,
     s.pirep_score > 0 ? `Pilot reports nearby: ${s.pirep_score.toFixed(1)}` : null,
+    s.model_score > 0 ? `Weather model: ${esc(s.model)} (${s.model_score.toFixed(1)})` : null,
     s.cloud_pct != null ? `Cloud at cruise: ${Math.round(s.cloud_pct)}%` : null,
+    s.vws != null ? `<span class="muted">Wind shear ${s.vws.toFixed(1)} kt/1000 ft`
+      + `${s.cape != null ? `, CAPE ${s.cape} J/kg` : ""}</span>` : null,
   ];
   return rows.filter(Boolean).join("<br>");
 }
@@ -92,22 +95,24 @@ function clearHover() {
   hoverIdx = -1;
 }
 
-function nearestSegment(pt) {
+function nearestSegment(pt, maxPx = HOVER_PX) {
   let best = null;
   for (let i = 0; i < hoverSegs.length; i++) {
     const { a, b } = hoverSegs[i];
     const pa = map.latLngToContainerPoint(a), pb = map.latLngToContainerPoint(b);
     const d = L.LineUtil.pointToSegmentDistance(pt, pa, pb);
-    if (d <= HOVER_PX && (!best || d < best.d)) best = { i, d, pa, pb };
+    if (d <= maxPx && (!best || d < best.d)) best = { i, d, pa, pb };
   }
   return best;
 }
 
-map.on("mousemove", (e) => {
-  if (!hoverSegs.length || !map.hasLayer(predictLayer)) return;
-  const hit = nearestSegment(e.containerPoint);
-  if (!hit) { if (hoverIdx !== -1) clearHover(); return; }
-  const snapPt = L.LineUtil.closestPointOnSegment(e.containerPoint, hit.pa, hit.pb);
+const TAP_PX = 44;            // touch: a fingertip is less precise than a cursor
+
+function showSegmentAt(pt, maxPx) {
+  if (!hoverSegs.length || !map.hasLayer(predictLayer)) return false;
+  const hit = nearestSegment(pt, maxPx);
+  if (!hit) { if (hoverIdx !== -1) clearHover(); return false; }
+  const snapPt = L.LineUtil.closestPointOnSegment(pt, hit.pa, hit.pb);
   const snap = map.containerPointToLatLng(snapPt);
   const seg = hoverSegs[hit.i];
   if (hit.i !== hoverIdx) {
@@ -128,8 +133,24 @@ map.on("mousemove", (e) => {
                          fillOpacity: 1, interactive: false }).addTo(hoverLayer);
   hoverCard.setLatLng(snap);
   if (!map.hasLayer(hoverCard)) hoverCard.addTo(map);
+  return true;
+}
+
+// Mouse: follow the cursor. Touch (phones, iPads): tap near the path to pin a
+// segment's card; tap elsewhere to clear it. Clicks do the same with a mouse.
+let lastTouch = 0;
+map.getContainer().addEventListener("touchstart", () => { lastTouch = Date.now(); }, { passive: true });
+map.on("mousemove", (e) => {
+  if (Date.now() - lastTouch < 800) return;  // emulated mouse event after a tap
+  showSegmentAt(e.containerPoint, HOVER_PX);
 });
-map.on("mouseout zoomstart movestart", clearHover);
+map.on("click", (e) => {
+  const touch = Date.now() - lastTouch < 800;
+  if (!showSegmentAt(e.containerPoint, touch ? HOVER_PX : TAP_PX)) clearHover();
+});
+map.on("zoomstart", clearHover);
+map.on("mouseout movestart", () => { if (Date.now() - lastTouch > 800) clearHover(); });
+
 
 function drawPrediction(data, refLon) {
   predictLayer.clearLayers();
@@ -145,7 +166,7 @@ function drawPrediction(data, refLon) {
   for (const h of data.history || []) {
     L.polyline(unwrap(h.path, refLon), {
       color: "#9aa5b5", weight: 1.5, opacity: 0.45, dashArray: "2 6", interactive: true,
-    }).bindTooltip(`KAL past flight ${h.date} (${h.icao24.toUpperCase()})`, { sticky: true })
+    }).bindTooltip(`${esc(data.callsign || query)} on ${esc(h.date)} (${esc(h.icao24.toUpperCase())})`, { sticky: true })
       .addTo(predictLayer);
   }
 
@@ -172,7 +193,7 @@ function drawPrediction(data, refLon) {
   if (dest) {
     const [[la, lo]] = unwrap([[dest.lat, dest.lon]], prev);
     L.circleMarker([la, lo], { radius: 4, color: "#fff", weight: 1.5, fillColor: "#2f7cf6", fillOpacity: 1 })
-      .bindTooltip(dest.iata || dest.icao, { permanent: true, direction: "right", className: "eta-label" })
+      .bindTooltip(esc(dest.iata || dest.icao), { permanent: true, direction: "right", className: "eta-label" })
       .addTo(predictLayer);
   }
 }
@@ -212,15 +233,16 @@ function renderOutlook(data) {
   setBadge("next-level", n.level);
   setP("next-detail", n.segments
     ? `${Math.round(n.nm)} nm ${m.planned ? "after take-off" : "ahead"}, worst ${n.max.toFixed(1)}/7` + (n.worst && n.max > 0 ? ` in ${fmtEta(n.worst.eta_min)}` : "")
-      + (n.worst?.advisories ? ` (${n.worst.advisories})` : "")
+      + (n.worst?.advisories || n.worst?.model ? ` (${n.worst.advisories || n.worst.model})` : "")
     : "no ground speed, can't time the path");
   setBadge("rest-level", r.level);
   setP("rest-detail", r.segments
     ? `${Math.round(r.nm)} nm, worst-5% avg ${r.es.toFixed(1)}/7, ${(100 * (r.share_moderate_plus || 0)).toFixed(0)}% moderate+`
     : "-");
   const adv = data.advisories_on_path || [];
-  setP("advisories", adv.length ? `Advisories on path: ${adv.join(", ")}` :
-    `No turbulence advisories on the path (${data.inputs.advisories} active, ${data.inputs.pireps} PIREPs checked).`);
+  setP("advisories", adv.length ? `On path: ${adv.join(", ")}` :
+    `No advisories or model turbulence on the path (${data.inputs.advisories} advisories active`
+    + `${data.inputs.pireps ? `, ${data.inputs.pireps} PIREPs` : ""} checked).`);
   setP("age", `· ${new Date(data.generated).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`);
 }
 
@@ -231,7 +253,22 @@ async function radarAhead(data) {
   if (!soon.length) return setP("radar-ahead", "-");
   const step = Math.max(1, Math.ceil(soon.length / RADAR_AHEAD_SAMPLES));
   const picks = soon.filter((_, i) => i % step === 0);
-  const vals = await Promise.all(picks.map(async (s) => {
+  const at = (s, box) => inRegion(s.start[0], s.start[1], box);
+  const usPicks = picks.filter((s) => at(s, REGIONS.us));
+  const caPicks = picks.filter((s) => at(s, REGIONS.canada));
+
+  if (!usPicks.length && !caPicks.length) {
+    // No point radar outside North America: summarise the weather model
+    // along the same stretch instead (cloud at cruise, convection).
+    const clouds = soon.map((s) => s.cloud_pct).filter((x) => x != null);
+    const capes = soon.map((s) => s.cape).filter((x) => x != null);
+    if (!clouds.length) return setP("radar-ahead", "no radar readout here (US/Canada only)");
+    const cMax = Math.max(...clouds), capeMax = capes.length ? Math.max(...capes) : 0;
+    return setP("radar-ahead", `model: up to ${Math.round(cMax)}% cloud at cruise`
+      + (capeMax >= 500 ? `, storm energy ${capeMax} J/kg` : ""));
+  }
+
+  const vals = await Promise.all(usPicks.map(async (s) => {
     try {
       return { s, v: await radarValueAt(s.start[0], s.start[1]) };
     } catch {
@@ -241,7 +278,7 @@ async function radarAhead(data) {
   const ok = vals.filter((x) => x.v !== undefined);
   if (!ok.length || ok.every((x) => x.v == null)) {
     // Outside NWS coverage: try Canadian radar along the same points.
-    const ca = await Promise.all(picks.map(async (s) => {
+    const ca = await Promise.all(caPicks.map(async (s) => {
       try { return { s, c: await canadaRadarAt(s.start[0], s.start[1]) }; } catch { return { s, c: undefined }; }
     }));
     const hits = ca.filter((x) => x.c);
@@ -444,7 +481,7 @@ async function estimateFlight(callsign, seen) {
                   fillColor: "#ffd54f", fillOpacity: 0.06, interactive: false }).addTo(estLayer);
   L.marker(pos, { icon: estimateIcon(est.trackDeg), zIndexOffset: 900 })
     .bindTooltip(est.arrived
-      ? `Estimated: probably landed at ${estBase.route?.destination?.iata || "the destination"}`
+      ? `Estimated: probably landed at ${esc(estBase.route?.destination?.iata || "the destination")}`
       : `Estimated position (no live data)<br>${Math.round(movedNm).toLocaleString()} nm along the predicted path since the last fix, `
         + `${fmtEta(elapsedMin)} ago, at ${Math.round(seen.gsKt)} kt<br>±${Math.round(radiusNm)} nm`,
       { direction: "top", offset: [0, -16] })

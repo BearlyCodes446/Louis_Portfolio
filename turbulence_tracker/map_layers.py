@@ -88,11 +88,12 @@ def turbulence_layer(bbox, alt_ft: Optional[float] = None, age_hours: float = 2.
               "bbox": f"{lat0:.1f},{lon0:.1f},{lat1:.1f},{lon1:.1f}"}
     if alt_ft is not None:
         params["level"] = int(round(alt_ft / 100))
+    us = awc.touches_north_america(bbox)  # PIREPs / US advisories only there
     if get_json is None:
-        raw = awc._get_json("pirep", params)
-        adv = awc.fetch_advisories(level_ft=alt_ft)
+        raw = awc._get_json("pirep", params) if us else []
+        adv = awc.fetch_advisories(level_ft=alt_ft, bbox=bbox, thunderstorms=True)
     else:  # tests: raw dict of endpoint -> json
-        raw = get_json("pirep", params)
+        raw = get_json("pirep", params) if us else []
         adv = get_json("advisories", None)
     return {"ok": True, "generated": now.isoformat(), "alt_ft": alt_ft,
             "advisories": advisories_json(adv, alt_ft, now, bbox),

@@ -14,7 +14,6 @@ import argparse
 import math
 import os
 import re
-import time
 
 import numpy as np
 import pandas as pd

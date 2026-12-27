@@ -75,6 +75,9 @@ def normalise_inputs(pireps, advisories):
             advisories["intensity"] = advisories["severity"]
         if "kind" not in advisories and "source" in advisories:
             advisories["kind"] = advisories["source"]
+            if "hazard" in advisories:  # e.g. "ISIGMET TS" for thunderstorm areas
+                ts = advisories["hazard"].astype(str).str.upper().eq("TS")
+                advisories.loc[ts, "kind"] = advisories.loc[ts, "kind"].astype(str) + " TS"
     return pireps, advisories
 
 
@@ -268,13 +271,19 @@ def _utc(t):
 
 
 def score_path(lats, lons, cruise_ft, pireps=None, advisories=None, now=None,
-               speed_kt=None, horizon_min=60.0, params=None):
+               speed_kt=None, horizon_min=60.0, params=None, model=None):
     """Score turbulence risk along an arbitrary path, e.g. a predicted track.
 
     Unlike score_route, each segment gets its own ETA (now + distance / speed),
     so an advisory only counts if it is valid when the aircraft gets there,
     and the result is split into the next `horizon_min` minutes and the rest.
     PIREPs are aged against `now`: they are observations, not forecasts.
+
+    model: optional callable(mid_lats, mid_lons, etas) -> DataFrame with one
+    row per segment and columns score, label (plus anything else, e.g.
+    cloud_pct, vws, cape, which are copied through). Used for weather-model
+    turbulence indices where there are no reports (see model_wx.py). A
+    failing model is ignored, so the PIREP / advisory score still comes back.
 
     Returns (segments DataFrame, {"next": summary, "rest": summary, "all": summary}).
     """
@@ -292,7 +301,18 @@ def score_path(lats, lons, cruise_ft, pireps=None, advisories=None, now=None,
 
     p_score, n_near = pirep_segment_scores(seg, pireps, cruise_ft, now, params)
     a_score, a_label = advisory_segment_scores(seg, advisories, cruise_ft, eta, params)
-    score = np.maximum(p_score, a_score)
+    n_seg = len(seg["mid_lat"])
+    m_score, m_label, m_extra = np.zeros(n_seg), [""] * n_seg, {}
+    if model is not None and n_seg:
+        try:
+            m = model(seg["mid_lat"], seg["mid_lon"], eta)
+        except Exception:  # noqa: BLE001 - model data is optional
+            m = None
+        if m is not None and len(m) == n_seg:
+            m_score = m["score"].fillna(0).to_numpy(dtype=float)
+            m_label = [str(x) if isinstance(x, str) else "" for x in m["label"]]
+            m_extra = {c: m[c].to_numpy() for c in ("cloud_pct", "vws", "cape") if c in m}
+    score = np.maximum(np.maximum(p_score, a_score), m_score)
 
     df = pd.DataFrame({
         "along_track_nm": seg["along_track_nm"],
@@ -304,7 +324,9 @@ def score_path(lats, lons, cruise_ft, pireps=None, advisories=None, now=None,
         "pirep_score": p_score, "pireps_nearby": n_near,
         "advisory_score": a_score,
         "advisories": [", ".join(sorted(set(x))) for x in a_label],
+        "model_score": m_score, "model": m_label,
         "score": score,
+        **m_extra,
     })
     in_horizon = (df["eta_min"] <= horizon_min).to_numpy()
     if not np.isfinite(eta_min).any():
@@ -324,7 +346,10 @@ def score_path(lats, lons, cruise_ft, pireps=None, advisories=None, now=None,
                 "share_moderate_plus": float((s >= MODERATE).mean()),
                 "worst": {"lat": float(w["mid_lat"]), "lon": float(w["mid_lon"]),
                           "score": float(w["score"]), "eta_min": float(w["eta_min"]),
-                          "advisories": w["advisories"]}}
+                          "advisories": w["advisories"],
+                          "model": w["model"] if w["model_score"] >= max(
+                              w["pirep_score"], w["advisory_score"]) and w["model_score"] > 0
+                          else ""}}
 
     return df, {"next": summarise(in_horizon), "rest": summarise(~in_horizon),
                 "all": summarise(np.ones(len(df), dtype=bool)),

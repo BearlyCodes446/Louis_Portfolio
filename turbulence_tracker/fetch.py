@@ -82,14 +82,37 @@ def fetch_sigmets(hazard: Optional[str] = "turb", type_: Optional[str] = None,
     return parse_sigmets(raw)
 
 
-def fetch_isigmets(hazard: Optional[str] = "turb", level_ft: Optional[float] = None,
+def fetch_isigmets(hazard: Any = "turb", level_ft: Optional[float] = None,
                    date: Optional[str] = None,
                    session: Optional[requests.Session] = None) -> pd.DataFrame:
-    """International SIGMETs (``/isigmet``) as a DataFrame."""
+    """International SIGMETs (``/isigmet``) as a DataFrame.
+
+    ``hazard`` may be a tuple such as ``("turb", "ts")``: then all SIGMETs are
+    fetched in one request and filtered here.
+    """
     level = None if level_ft is None else int(round(level_ft / 100))
-    raw = _get_json("isigmet", {"hazard": hazard, "level": level,
+    one = hazard if isinstance(hazard, str) else None
+    raw = _get_json("isigmet", {"hazard": one, "level": level,
                                 "date": date}, session)
-    return parse_isigmets(raw)
+    return parse_isigmets(raw, hazard=hazard)
+
+
+# Domestic US products (/airsigmet, /gairmet) only cover the US, its oceanic
+# FIRs near North America and Alaska. Skip them for routes elsewhere.
+NORTH_AMERICA = (15.0, -170.0, 75.0, -50.0)  # lat0, lon0, lat1, lon1
+
+
+def touches_north_america(bbox) -> bool:
+    """bbox = (lat0, lon0, lat1, lon1); a box spanning 360 deg touches everything."""
+    if bbox is None:
+        return True
+    lat0, lon0, lat1, lon1 = bbox
+    n0, w0, n1, e1 = NORTH_AMERICA
+    if lat1 < n0 or lat0 > n1:
+        return False
+    if lon1 - lon0 >= 360:
+        return True
+    return not (lon1 < w0 or lon0 > e1)
 
 
 def fetch_gairmets(hazard: Optional[str] = None, date: Optional[str] = None,
@@ -109,14 +132,23 @@ def fetch_gairmets(hazard: Optional[str] = None, date: Optional[str] = None,
 
 
 def fetch_advisories(date: Optional[str] = None, level_ft: Optional[float] = None,
-                     session: Optional[requests.Session] = None) -> pd.DataFrame:
+                     session: Optional[requests.Session] = None,
+                     bbox=None, thunderstorms: bool = False) -> pd.DataFrame:
     """All turbulence advisories (domestic SIGMET/AIRMET, international
-    SIGMET, G-AIRMET) in one DataFrame with ``ADVISORY_COLUMNS``."""
-    frames = [
-        fetch_sigmets(level_ft=level_ft, date=date, session=session),
-        fetch_isigmets(level_ft=level_ft, date=date, session=session),
-        fetch_gairmets(date=date, session=session),
-    ]
+    SIGMET, G-AIRMET) in one DataFrame with ``ADVISORY_COLUMNS``.
+
+    With ``bbox`` = (lat0, lon0, lat1, lon1) outside North America, the
+    US-only products are not requested at all. ``thunderstorms=True`` adds
+    international thunderstorm (TS) SIGMETs, which matter more than TURB ones
+    in the tropics.
+    """
+    us = touches_north_america(bbox)
+    frames = [fetch_isigmets(hazard=("turb", "ts") if thunderstorms else "turb",
+                             level_ft=level_ft, date=date, session=session)]
+    if us:
+        frames = [fetch_sigmets(level_ft=level_ft, date=date, session=session),
+                  frames[0],
+                  fetch_gairmets(date=date, session=session)]
     df = _concat(frames)
     if level_ft is not None and not df.empty:
         # G-AIRMET has no server-side level filter; apply the same +-3000 ft.

@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import turbulence_tracker as tt
+from turbulence_tracker import turbulence_tracker as tt
 
 
 # --- geometry: known answers -------------------------------------------------
@@ -157,4 +157,5 @@ def test_plot_map_writes_png(tmp_path):
     flight = tt.parse_state(STATE)
     near = tt.nearby_reports(tt.parse_pireps(RECORDS), 40.0, -95.0, 150)
     out = tt.plot_map(flight, near, 150, 1.6, tmp_path / "map.png")
-    assert (tmp_path / "map.png").stat().st_size > 10_000
+    assert out == tmp_path / "map.png"
+    assert out.stat().st_size > 10_000

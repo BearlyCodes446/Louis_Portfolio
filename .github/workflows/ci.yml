@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - name: Install
+        run: pip install -r turbulence_tracker/requirements.txt ruff
+      - name: Lint (Python)
+        run: ruff check turbulence_tracker --select E,F,W,B --ignore E501,B905,E741,E731
+      - name: Tests (offline)
+        run: python -m pytest -q turbulence_tracker
+      - name: Syntax check (browser JS)
+        run: for f in turbulence_tracker/radar_flight_map/*.js; do node --check "$f"; done

@@ -341,23 +341,38 @@ def parse_sigmets(raw: Any, hazard: Optional[str] = "TURB") -> pd.DataFrame:
     return _frame(rows, ADVISORY_COLUMNS, ["valid_from", "valid_to"])
 
 
-def parse_isigmets(raw: Any, hazard: Optional[str] = "TURB") -> pd.DataFrame:
+# Thunderstorm SIGMETs (embedded, obscured, frequent, squall line) carry no
+# turbulence qualifier, but ICAO SIGMETs for TS imply severe turbulence in and
+# near the cells. Scored as moderate-severe: aircraft deviate around storms,
+# so a TS area on the path is a "likely bumpy / rerouting" signal.
+TS_SEVERITY = "MOD-SEV"
+
+
+def parse_isigmets(raw: Any, hazard: Any = "TURB") -> pd.DataFrame:
     """International ``/isigmet`` JSON -> DataFrame with ``ADVISORY_COLUMNS``.
 
-    Severity comes from the ``qualifier`` field (e.g. ``"SEV"``).
+    ``hazard`` is one hazard (``"TURB"``), several (``("TURB", "TS")``) or
+    None for all. Severity comes from the ``qualifier`` field (e.g.
+    ``"SEV"``); thunderstorm (TS) SIGMETs get ``TS_SEVERITY``.
     """
+    if isinstance(hazard, str):
+        hazard = (hazard,)
+    wanted = {h.upper() for h in hazard} if hazard else None
     rows = []
     for rec in _records(raw):
         hz = str(_first(rec, "hazard") or "").upper()
-        if hazard and hz and hz != hazard.upper():
+        if wanted and hz and hz not in wanted:
             continue
+        sev = _severity_code(_first(rec, "qualifier", "severity"))
+        if hz == "TS" and sev not in INTENSITY_RANK:
+            sev = TS_SEVERITY
         fir = _first(rec, "firId", "firName")
         rows.append(_advisory_row(
             "ISIGMET",
             advisory_id=_first(rec, "isigmetId", "seriesId"),
             issuer=_first(rec, "icaoId", "firId") if fir is None else fir,
             hazard=hz or None,
-            severity=_severity_code(_first(rec, "qualifier", "severity")),
+            severity=sev,
             valid_from=_to_time(_first(rec, "validTimeFrom")),
             valid_to=_to_time(_first(rec, "validTimeTo")),
             base_ft=_altitude_ft(_first(rec, "base", "altitudeLow")),

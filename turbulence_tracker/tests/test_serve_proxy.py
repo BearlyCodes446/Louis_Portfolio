@@ -95,3 +95,61 @@ def test_retry_after_parsing():
     assert serve._retry_after({"Retry-After": "30"}, 300) == 30
     assert serve._retry_after({"X-Rate-Limit-Retry-After-Seconds": "999999"}, 300) == 6 * 3600
     assert serve._retry_after({}, 300) == 300
+
+
+# ---------- input validation, cache bound, no directory listing ----------
+
+def _base(url):
+    return url.split("/proxy/")[0]
+
+
+@pytest.mark.parametrize("query", [
+    "callsign=../../etc",          # would end up in the hexdb.io URL path
+    "callsign=KAL036&lat=nan&lon=10",
+    "callsign=KAL036&lat=95&lon=10",
+    "callsign=KAL036&hex=zzzzzz",
+    "callsign=KAL036&dest=K%2FJFK",
+    "",
+])
+def test_predict_rejects_bad_parameters(proxy, query):
+    _, url = proxy
+    status, body = _get(f"{_base(url)}/api/predict?{query}")
+    assert status == 400 and body["ok"] is False
+
+
+@pytest.mark.parametrize("path", [
+    "/api/clouds?lat=999&lon=0",
+    "/api/clouds?lat=inf&lon=0",
+    "/api/turbulence?lat0=50&lon0=0&lat1=40&lon1=10",   # corners reversed
+])
+def test_layers_reject_bad_parameters(proxy, path):
+    _, url = proxy
+    status, body = _get(_base(url) + path)
+    assert status == 400 and body["ok"] is False
+
+
+def test_cache_is_bounded():
+    serve = _load_serve()
+    for i in range(serve.CACHE_MAX + 50):
+        serve._cache_put(("k", i), b"x")
+    assert len(serve._predict_cache) == serve.CACHE_MAX
+    assert ("k", 0) not in serve._predict_cache          # oldest went first
+    assert serve._cache_get(("k", serve.CACHE_MAX + 49), 60) == b"x"
+
+
+def test_no_directory_listing(tmp_path):
+    from functools import partial
+    serve = _load_serve()
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "index.html").write_text("<!doctype html><title>ok</title>")
+    handler = type("H", (serve.Handler,), {"log_message": lambda *a: None})
+    srv = _serve(partial(handler, directory=str(tmp_path)))
+    base = f"http://127.0.0.1:{srv.server_port}"
+    try:
+        with urllib.request.urlopen(base + "/", timeout=5) as r:
+            assert r.status == 200 and r.headers["X-Content-Type-Options"] == "nosniff"
+        with pytest.raises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(base + "/sub/", timeout=5)
+        assert e.value.code == 404
+    finally:
+        srv.shutdown()
